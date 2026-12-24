@@ -142,6 +142,7 @@ export class HuggingFaceDriver implements StorageDriverV2 {
       body: JSON.stringify({
         operation: 'upload',
         transfers: ['basic', 'multipart'],
+        hash_algo: 'sha256',
         objects: [{ oid, size: input.size }],
       }),
     });
@@ -179,7 +180,10 @@ export class HuggingFaceDriver implements StorageDriverV2 {
               body: partBytes as unknown as BodyInit,
             });
             if (!putRes.ok) await this.handleErrorResponse(putRes, `LFS multipart 分片 ${partNum}`);
-            const etag = (putRes.headers.get('etag') || '').replace(/^"|"$/g, '');
+            const etag = (putRes.headers.get('etag') || '').replace(/^"|"$/g, '').trim();
+            if (!etag) {
+              throw new DriverError('transient', `Hugging Face LFS multipart 分片 ${partNum} 响应缺少 ETag`, 502);
+            }
             completedParts.push({ partNumber: partNum, etag });
           }
           // Complete multipart

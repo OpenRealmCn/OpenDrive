@@ -580,5 +580,6 @@ export interface DownloadPlan {
   storageId: string | null;
   segments: DownloadPlanSegment[];
   concurrency: number;
+  maxBufferBytes?: number;
   expiresAt: number;
 }

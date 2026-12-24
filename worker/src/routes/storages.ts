@@ -20,6 +20,26 @@ import { requireAdmin } from '../middleware/auth';
 import { audit } from '../utils/audit';
 import { jsonError, jsonOk } from '../utils/range';
 
+
+function validateDriverConfigFields(
+  type: DriverId,
+  config: Record<string, unknown> | undefined
+): Record<string, string> {
+  const entry = DRIVER_REGISTRY[type];
+  if (!entry) return { type: '不支持的驱动类型' };
+  const errors: Record<string, string> = {};
+  const cfg = config ?? {};
+  for (const field of entry.configSchema) {
+    if (!field.required) continue;
+    const raw = cfg[field.key];
+    const str = typeof raw === 'string' ? raw.trim() : raw === undefined || raw === null ? '' : String(raw).trim();
+    if (!str) {
+      errors[field.key] = `${field.label}不能为空`;
+    }
+  }
+  return errors;
+}
+
 export const storageAdminRoutes = new Hono<{ Bindings: Env }>();
 
 storageAdminRoutes.use('*', requireAdmin);
@@ -87,6 +107,21 @@ storageAdminRoutes.post('/', async (c) => {
     }
   }
 
+  const fieldErrors = validateDriverConfigFields(body.type, body.config);
+  if (Object.keys(fieldErrors).length > 0) {
+    return c.json(
+      {
+        ok: false,
+        error: {
+          code: 'VALIDATION_ERROR',
+          message: Object.values(fieldErrors).join('；'),
+          fields: fieldErrors,
+        },
+      },
+      400
+    );
+  }
+
   const row = await saveStorageInstance(c.env, {
     id: body.id,
     type: body.type,
@@ -138,6 +173,23 @@ storageAdminRoutes.patch('/:id', async (c) => {
   const name = body.name !== undefined ? body.name.trim() : existing.name;
   if (!name || name.length > 80) {
     return jsonError(c, 'INVALID_NAME', '实例名称不能为空且不超过 80 字', 400);
+  }
+
+  if (body.config !== undefined && existing.id !== 'default-r2' && existing.id !== 'default-telegram') {
+    const fieldErrors = validateDriverConfigFields(existing.type, body.config);
+    if (Object.keys(fieldErrors).length > 0) {
+      return c.json(
+        {
+          ok: false,
+          error: {
+            code: 'VALIDATION_ERROR',
+            message: Object.values(fieldErrors).join('；'),
+            fields: fieldErrors,
+          },
+        },
+        400
+      );
+    }
   }
 
   const row = await saveStorageInstance(c.env, {

@@ -6,16 +6,21 @@ import { isTruthyEnv } from '../env';
 import { resolveContentOwnerId } from './dedup';
 import { isHighRiskInlineFilename } from './range';
 
-export const DOWNLOAD_PLAN_TTL_SEC = 900; // 15 minutes
+export const DOWNLOAD_PLAN_TTL_SEC = 300; // 5 minutes short TTL
 export const R2_DIRECT_SEGMENT_SIZE = 16 * 1024 * 1024; // 16 MiB segments for parallel Range fetches
 
 export interface ChunkTicketPayload {
-  fid: string; // file id
-  oid: string; // content owner id
-  sid: string; // storage id
-  drv: DriverId;
-  st?: string; // optional share token
-  exp: number;
+  fid: string;    // file id
+  oid: string;    // content owner id
+  sid: string;    // storage id
+  drv: DriverId;  // driver type
+  pid: string;    // plan id (bounded per-plan usage)
+  idx: number;    // bound segment/chunk index
+  maxIdx: number; // maximum valid index in this plan
+  s: number;      // bound start byte
+  e: number;      // bound end byte (-1 for 0-byte file)
+  st?: string;    // optional share token
+  exp: number;    // expiry timestamp (ms)
 }
 
 const ticketEncoder = new TextEncoder();
@@ -26,7 +31,7 @@ export async function signChunkTicket(
   payload: ChunkTicketPayload
 ): Promise<string> {
   const encoded = toBase64Url(ticketEncoder.encode(JSON.stringify(payload)));
-  const sig = await hmacSha256Base64Url(env.DOWNLOAD_SIGN_SECRET, `chunk:${encoded}`);
+  const sig = await hmacSha256Base64Url(env.DOWNLOAD_SIGN_SECRET, `chunk:v2:${encoded}`);
   return `${encoded}.${sig}`;
 }
 
@@ -38,11 +43,25 @@ export async function verifyChunkTicket(
   if (dot <= 0) return null;
   const encoded = ticket.slice(0, dot);
   const sig = ticket.slice(dot + 1);
-  const ok = await verifyHmacBase64Url(env.DOWNLOAD_SIGN_SECRET, `chunk:${encoded}`, sig);
+  const ok = await verifyHmacBase64Url(env.DOWNLOAD_SIGN_SECRET, `chunk:v2:${encoded}`, sig);
   if (!ok) return null;
   try {
     const parsed = JSON.parse(ticketDecoder.decode(fromBase64Url(encoded))) as ChunkTicketPayload;
-    if (!parsed || typeof parsed.fid !== 'string' || typeof parsed.exp !== 'number') return null;
+    if (
+      !parsed ||
+      typeof parsed.fid !== 'string' ||
+      typeof parsed.oid !== 'string' ||
+      typeof parsed.sid !== 'string' ||
+      typeof parsed.pid !== 'string' ||
+      !Number.isInteger(parsed.idx) ||
+      !Number.isInteger(parsed.maxIdx) ||
+      !Number.isInteger(parsed.s) ||
+      !Number.isInteger(parsed.e) ||
+      typeof parsed.exp !== 'number'
+    ) {
+      return null;
+    }
+    if (parsed.idx < 0 || parsed.maxIdx < 0 || parsed.idx > parsed.maxIdx) return null;
     if (parsed.exp <= Date.now()) return null;
     return parsed;
   } catch {
@@ -75,21 +94,28 @@ export async function buildDownloadPlan(
   const driver = await getDriverForFile(env, file);
   const expiresAt = Date.now() + DOWNLOAD_PLAN_TTL_SEC * 1000;
   const origin = options.baseOrigin.replace(/\/+$/, '');
-
-  const ticket = await signChunkTicket(env, {
-    fid: file.id,
-    oid: ownerId,
-    sid: driver.instanceId,
-    drv: driver.type,
-    ...(options.shareToken ? { st: options.shareToken } : {}),
-    exp: expiresAt,
-  });
+  const planId = crypto.randomUUID();
 
   const segments: DownloadPlanSegment[] = [];
   const highRisk = isHighRiskInlineFilename(file.name);
 
+  const makeTicket = (idx: number, maxIdx: number, start: number, end: number) =>
+    signChunkTicket(env, {
+      fid: file.id,
+      oid: ownerId,
+      sid: driver.instanceId,
+      drv: driver.type,
+      pid: planId,
+      idx,
+      maxIdx,
+      s: start,
+      e: end,
+      ...(options.shareToken ? { st: options.shareToken } : {}),
+      exp: expiresAt,
+    });
+
   if (file.size === 0) {
-    // Empty file: single zero-byte proxy segment
+    const ticket = await makeTicket(0, 0, 0, -1);
     segments.push({
       index: 0,
       start: 0,
@@ -99,7 +125,6 @@ export async function buildDownloadPlan(
       expiresAt,
     });
   } else if (driver.capabilities.chunked) {
-    // Chunked backend (Telegram, GitHub, HF, ModelScope, Feishu)
     const rows = await env.DB.prepare(
       'SELECT chunk_index, size, sha256, remote_id, remote_meta FROM file_chunks WHERE file_id = ? ORDER BY chunk_index ASC'
     )
@@ -120,7 +145,6 @@ export async function buildDownloadPlan(
       remoteMeta: r.remote_meta ?? undefined,
     }));
 
-    // Ask driver for credential-free direct URLs (Telegram/GitHub/ModelScope/Feishu ALWAYS return null!)
     const signedDirect =
       driver.capabilities.browserDirectChunkRead && driver.signChunkReadUrls
         ? await driver
@@ -139,12 +163,14 @@ export async function buildDownloadPlan(
         : null;
 
     const directMap = new Map((signedDirect ?? []).map((s) => [s.chunkIndex, s]));
+    const maxIdx = chunks.reduce((m, c) => Math.max(m, c.chunkIndex), 0);
     let offset = 0;
     for (const ch of chunks) {
       const start = offset;
       const end = offset + ch.size - 1;
       offset += ch.size;
-      const proxyUrl = `${origin}/d/chunk/${encodeURIComponent(ticket)}/${ch.chunkIndex}`;
+      const segTicket = await makeTicket(ch.chunkIndex, maxIdx, start, end);
+      const proxyUrl = `${origin}/d/chunk/${encodeURIComponent(segTicket)}/${ch.chunkIndex}`;
       const directInfo = directMap.get(ch.chunkIndex);
       segments.push({
         index: ch.chunkIndex,
@@ -186,10 +212,12 @@ export async function buildDownloadPlan(
 
     const segSize = R2_DIRECT_SEGMENT_SIZE;
     const count = Math.ceil(file.size / segSize);
+    const maxIdx = Math.max(0, count - 1);
     for (let i = 0; i < count; i++) {
       const start = i * segSize;
       const end = Math.min(file.size - 1, start + segSize - 1);
-      const proxyUrl = `${origin}/d/chunk/${encodeURIComponent(ticket)}/${i}?start=${start}&end=${end}`;
+      const segTicket = await makeTicket(i, maxIdx, start, end);
+      const proxyUrl = `${origin}/d/chunk/${encodeURIComponent(segTicket)}/${i}?start=${start}&end=${end}`;
       segments.push({
         index: i,
         start,
@@ -202,13 +230,16 @@ export async function buildDownloadPlan(
     }
   }
 
-  const concurrency = Math.max(
-    1,
-    Math.min(8, options.concurrency ?? (driver.capabilities.recommendedConcurrency >= 3 ? 4 : 3))
-  );
+  const hasProxied = segments.some((s) => !s.direct);
+  const defaultConc = hasProxied
+    ? Math.min(3, Math.max(1, driver.capabilities.recommendedConcurrency))
+    : driver.capabilities.recommendedConcurrency >= 3
+      ? 4
+      : 3;
+  const concurrency = Math.max(1, Math.min(hasProxied ? 4 : 8, options.concurrency ?? defaultConc));
 
   return {
-    planId: crypto.randomUUID(),
+    planId,
     fileId: file.id,
     name: file.name,
     size: file.size,

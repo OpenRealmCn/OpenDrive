@@ -35,6 +35,8 @@ export interface Env {
   // Secrets (injected via `wrangler secret put` or selfhost .env)
   ADMIN_PASSWORD_HASH: string;
   SESSION_SECRET: string;
+  STORAGE_ENC_KEY?: string;
+  STORAGE_ENC_KEY_PREV?: string;
   DOWNLOAD_SIGN_SECRET: string;
   R2_ACCOUNT_ID?: string;
   R2_ACCESS_KEY_ID?: string;

@@ -55,7 +55,7 @@ function mapFile(row: FileRow): FileItem {
     mime: row.mime,
     sha256: row.sha256,
     driver: row.driver,
-    storageId: row.storage_id ?? null,
+    storageId: row.storage_id || (row.driver === 'telegram' ? 'default-telegram' : 'default-r2'),
     chunkSize: row.chunk_size,
     chunkCount: row.chunk_count,
     status: row.status,
@@ -118,7 +118,7 @@ folderRoutes.get('/', async (c) => {
       .bind(like)
       .all<FolderRow>();
     filesRes = await c.env.DB.prepare(
-      `SELECT id, folder_id, name, size, mime, sha256, driver, storage_key, chunk_size, chunk_count, status, created_at, updated_at
+      `SELECT id, folder_id, name, size, mime, sha256, driver, storage_id, storage_key, chunk_size, chunk_count, status, created_at, updated_at
        FROM files WHERE deleted_at IS NULL AND status = 'ready' AND name LIKE ?
        ORDER BY updated_at DESC LIMIT ? OFFSET ?`
     )
@@ -145,14 +145,14 @@ folderRoutes.get('/', async (c) => {
 
     filesRes = parentId
       ? await c.env.DB.prepare(
-          `SELECT id, folder_id, name, size, mime, sha256, driver, storage_key, chunk_size, chunk_count, status, created_at, updated_at
+          `SELECT id, folder_id, name, size, mime, sha256, driver, storage_id, storage_key, chunk_size, chunk_count, status, created_at, updated_at
            FROM files WHERE folder_id = ? AND status = 'ready' AND deleted_at IS NULL
            ORDER BY updated_at DESC LIMIT ? OFFSET ?`
         )
           .bind(parentId, limit, offset)
           .all<FileRow>()
       : await c.env.DB.prepare(
-          `SELECT id, folder_id, name, size, mime, sha256, driver, storage_key, chunk_size, chunk_count, status, created_at, updated_at
+          `SELECT id, folder_id, name, size, mime, sha256, driver, storage_id, storage_key, chunk_size, chunk_count, status, created_at, updated_at
            FROM files WHERE folder_id IS NULL AND status = 'ready' AND deleted_at IS NULL
            ORDER BY updated_at DESC LIMIT ? OFFSET ?`
         )

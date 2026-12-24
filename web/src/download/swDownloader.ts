@@ -11,9 +11,20 @@ export interface SwDownloadProgress {
 }
 
 const SW_PATH = '/opendrive-sw.js';
+const MOBILE_MAX_BUFFER_BYTES = 64 * 1024 * 1024;   // 64 MiB on mobile
+const DESKTOP_MAX_BUFFER_BYTES = 256 * 1024 * 1024; // 256 MiB on desktop
+const HANDSHAKE_TIMEOUT_MS = 8000;
+
 let regPromise: Promise<ServiceWorkerRegistration | null> | null = null;
 const progressListeners = new Map<string, (p: SwDownloadProgress) => void>();
+const startWaiters = new Map<string, { resolve: (ok: boolean) => void; timer: number }>();
+const errorListeners = new Map<string, (message: string) => void>();
 let messageListenerAttached = false;
+
+function isMobileViewport(): boolean {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
+  return (navigator.maxTouchPoints > 0 && window.innerWidth < 900) || /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
+}
 
 function ensureMessageListener(): void {
   if (messageListenerAttached || typeof navigator === 'undefined' || !('serviceWorker' in navigator)) {
@@ -21,13 +32,47 @@ function ensureMessageListener(): void {
   }
   messageListenerAttached = true;
   navigator.serviceWorker.addEventListener('message', (event) => {
-    const data = event.data as (SwDownloadProgress & { type?: string }) | undefined;
-    if (!data || data.type !== 'DOWNLOAD_PROGRESS' || !data.planId) return;
-    const cb = progressListeners.get(data.planId);
-    if (cb) {
-      cb(data);
-      if (data.done) {
-        progressListeners.delete(data.planId);
+    const data = event.data as
+      | (SwDownloadProgress & { type?: string; message?: string })
+      | undefined;
+    if (!data || !data.planId) return;
+
+    if (data.type === 'DOWNLOAD_STARTED') {
+      const waiter = startWaiters.get(data.planId);
+      if (waiter) {
+        window.clearTimeout(waiter.timer);
+        startWaiters.delete(data.planId);
+        waiter.resolve(true);
+      }
+      return;
+    }
+
+    if (data.type === 'DOWNLOAD_ERROR') {
+      const msg = data.message || 'Service Worker 下载失败';
+      const waiter = startWaiters.get(data.planId);
+      if (waiter) {
+        window.clearTimeout(waiter.timer);
+        startWaiters.delete(data.planId);
+        waiter.resolve(false);
+      } else {
+        const onErr = errorListeners.get(data.planId);
+        if (onErr) {
+          errorListeners.delete(data.planId);
+          progressListeners.delete(data.planId);
+          onErr(msg);
+        }
+      }
+      return;
+    }
+
+    if (data.type === 'DOWNLOAD_PROGRESS') {
+      const cb = progressListeners.get(data.planId);
+      if (cb) {
+        cb(data);
+        if (data.done) {
+          progressListeners.delete(data.planId);
+          errorListeners.delete(data.planId);
+        }
       }
     }
   });
@@ -54,20 +99,43 @@ export async function ensureDownloadServiceWorker(): Promise<ServiceWorker | nul
   const reg = await regPromise;
   if (!reg) return null;
 
-  // Wait until active controller is ready (up to 4s)
+  // Ensure SW is actually controlling this page (otherwise iframe fetch won't be intercepted!)
   if (navigator.serviceWorker.controller) {
     return navigator.serviceWorker.controller;
   }
-  const readyReg = await Promise.race([
+
+  await Promise.race([
     navigator.serviceWorker.ready,
-    new Promise<null>((r) => window.setTimeout(() => r(null), 4000)),
+    new Promise<null>((r) => window.setTimeout(() => r(null), 3000)),
   ]);
-  return navigator.serviceWorker.controller || readyReg?.active || reg.active || null;
+
+  if (!navigator.serviceWorker.controller) {
+    await new Promise<void>((resolve) => {
+      const t = window.setTimeout(resolve, 1500);
+      navigator.serviceWorker.addEventListener(
+        'controllerchange',
+        () => {
+          window.clearTimeout(t);
+          resolve();
+        },
+        { once: true }
+      );
+    });
+  }
+
+  return navigator.serviceWorker.controller || null;
 }
 
 export async function registerPlanWithSw(plan: DownloadPlan): Promise<boolean> {
   const sw = await ensureDownloadServiceWorker();
   if (!sw) return false;
+
+  const enrichedPlan: DownloadPlan = {
+    ...plan,
+    maxBufferBytes:
+      plan.maxBufferBytes ??
+      (isMobileViewport() ? MOBILE_MAX_BUFFER_BYTES : DESKTOP_MAX_BUFFER_BYTES),
+  };
 
   return new Promise<boolean>((resolve) => {
     const channel = new MessageChannel();
@@ -77,7 +145,7 @@ export async function registerPlanWithSw(plan: DownloadPlan): Promise<boolean> {
       resolve(Boolean(ev.data?.ok));
     };
     try {
-      sw.postMessage({ type: 'REGISTER_PLAN', plan }, [channel.port2]);
+      sw.postMessage({ type: 'REGISTER_PLAN', plan: enrichedPlan }, [channel.port2]);
     } catch {
       window.clearTimeout(timer);
       resolve(false);
@@ -86,13 +154,15 @@ export async function registerPlanWithSw(plan: DownloadPlan): Promise<boolean> {
 }
 
 /**
- * Registers a DownloadPlan with the Service Worker and triggers a native browser
- * streaming download via /__opendrive_dl/{planId}.
- * Returns true if SW download was started, false if caller should fall back.
+ * Registers a DownloadPlan with the Service Worker, triggers /__opendrive_dl/{planId},
+ * and waits for the SW DOWNLOAD_STARTED handshake before returning true.
+ * Returns false if SW is not controlling, registration fails, or the first segment fails,
+ * so the caller automatically falls back to the normal downloader.
  */
 export async function startSwAcceleratedDownload(
   plan: DownloadPlan,
-  onProgress?: (p: SwDownloadProgress) => void
+  onProgress?: (p: SwDownloadProgress) => void,
+  onRuntimeError?: (message: string) => void
 ): Promise<boolean> {
   const registered = await registerPlanWithSw(plan);
   if (!registered) return false;
@@ -100,13 +170,32 @@ export async function startSwAcceleratedDownload(
   if (onProgress) {
     progressListeners.set(plan.planId, onProgress);
   }
+  if (onRuntimeError) {
+    errorListeners.set(plan.planId, onRuntimeError);
+  }
+
+  const handshakePromise = new Promise<boolean>((resolve) => {
+    const timer = window.setTimeout(() => {
+      startWaiters.delete(plan.planId);
+      resolve(false);
+    }, HANDSHAKE_TIMEOUT_MS);
+    startWaiters.set(plan.planId, { resolve, timer });
+  });
 
   const downloadUrl = `/__opendrive_dl/${encodeURIComponent(plan.planId)}`;
-  // Use a hidden iframe (not <a download>) so Chromium routes the navigation through the Service Worker!
   const iframe = document.createElement('iframe');
   iframe.style.display = 'none';
   iframe.src = downloadUrl;
   document.body.appendChild(iframe);
+
+  const started = await handshakePromise;
+  if (!started) {
+    progressListeners.delete(plan.planId);
+    errorListeners.delete(plan.planId);
+    iframe.remove();
+    return false;
+  }
+
   window.setTimeout(() => iframe.remove(), 60_000);
   return true;
 }

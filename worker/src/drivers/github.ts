@@ -108,25 +108,32 @@ export class GitHubReleaseDriver implements StorageDriverV2 {
       return this.activeReleaseId;
     }
 
-    const res = await this.fetchImpl(
-      `${this.apiBase}/repos/${this.owner}/${this.repo}/releases?per_page=30`,
-      { headers: this.authHeaders() }
-    );
-    if (!res.ok) await this.handleErrorResponse(res, '列出 Releases');
-    const releases = (await res.json()) as GitHubRelease[];
-
+    const escapedPrefix = this.tagPrefix.replace(/[.*+?^$()|[\]\\{}]/g, (ch) => '\\' + ch);
+    const tagRegex = new RegExp(`^${escapedPrefix}-(\\d+)$`);
     let maxSeq = 0;
-    for (const rel of releases) {
-      const m = rel.tag_name.match(new RegExp(`^${this.tagPrefix}-(\\d+)$`));
-      if (m) {
-        const seq = Number(m[1]);
-        if (seq > maxSeq) maxSeq = seq;
-        const count = Array.isArray(rel.assets) ? rel.assets.length : 0;
-        if (count < this.assetsPerRelease) {
-          this.activeReleaseId = rel.id;
-          return rel.id;
+    const perPage = 100;
+    for (let page = 1; page <= 50; page++) {
+      const res = await this.fetchImpl(
+        `${this.apiBase}/repos/${this.owner}/${this.repo}/releases?per_page=${perPage}&page=${page}`,
+        { headers: this.authHeaders() }
+      );
+      if (!res.ok) await this.handleErrorResponse(res, '列出 Releases');
+      const releases = (await res.json()) as GitHubRelease[];
+      if (!Array.isArray(releases) || releases.length === 0) break;
+
+      for (const rel of releases) {
+        const m = rel.tag_name.match(tagRegex);
+        if (m) {
+          const seq = Number(m[1]);
+          if (seq > maxSeq) maxSeq = seq;
+          const count = Array.isArray(rel.assets) ? rel.assets.length : 0;
+          if (count < this.assetsPerRelease) {
+            this.activeReleaseId = rel.id;
+            return rel.id;
+          }
         }
       }
+      if (releases.length < perPage) break;
     }
 
     // Create next rotated release

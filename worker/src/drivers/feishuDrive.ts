@@ -328,18 +328,35 @@ export class FeishuDriveDriver implements StorageDriverV2 {
       range: input.range,
       maxChunks,
       fetchSlice: async (slice) => {
+        await paceFeishuRequest(this.appId);
         const dlUrl = `${this.apiBase}/open-apis/drive/v1/files/${encodeURIComponent(slice.chunk.remoteId)}/download`;
-        const res = await this.fetchImpl(dlUrl, {
+        const rangeHeader = `bytes=${slice.localStart}-${slice.localEnd}`;
+        const firstRes = await this.fetchImpl(dlUrl, {
           headers: {
             Authorization: `Bearer ${token}`,
-            Range: `bytes=${slice.localStart}-${slice.localEnd}`,
+            Range: rangeHeader,
           },
+          redirect: 'manual',
         });
-        if (!res.ok && res.status !== 206) {
-          const data = (await res.json().catch(() => ({}))) as { code?: number; msg?: string };
-          this.handleFeishuCode(data.code, data.msg, res, `下载分片 ${slice.chunk.remoteId}`);
+        let dataRes = firstRes;
+        if (firstRes.status >= 300 && firstRes.status < 400) {
+          const location = firstRes.headers.get('location');
+          if (!location) {
+            throw new DriverError('transient', '飞书下载重定向缺少 Location 头', 502);
+          }
+          const targetUrl = new URL(location, dlUrl).toString();
+          const sameOrigin = new URL(targetUrl).origin === new URL(this.apiBase).origin;
+          dataRes = await this.fetchImpl(targetUrl, {
+            headers: sameOrigin
+              ? { Authorization: `Bearer ${token}`, Range: rangeHeader }
+              : { Range: rangeHeader },
+          });
         }
-        return normalizeUpstreamRangeStream(res, slice.localStart, slice.localEnd, slice.chunk.size);
+        if (!dataRes.ok && dataRes.status !== 206) {
+          const data = (await dataRes.json().catch(() => ({}))) as { code?: number; msg?: string };
+          this.handleFeishuCode(data.code, data.msg, dataRes, `下载分片 ${slice.chunk.remoteId}`);
+        }
+        return normalizeUpstreamRangeStream(dataRes, slice.localStart, slice.localEnd, slice.chunk.size);
       },
     });
   }
@@ -351,6 +368,7 @@ export class FeishuDriveDriver implements StorageDriverV2 {
     if (!this.appId || !this.appSecret || input.chunks.length === 0) return;
     const token = await this.getTenantAccessToken();
     for (const ch of input.chunks) {
+      await paceFeishuRequest(this.appId);
       const delUrl = `${this.apiBase}/open-apis/drive/v1/files/${encodeURIComponent(ch.remoteId)}?type=file`;
       const res = await this.fetchImpl(delUrl, {
         method: 'DELETE',

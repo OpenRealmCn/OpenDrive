@@ -625,4 +625,101 @@ describe('Selfhost E2E: Pluggable Storage Drivers, Download Plan & Filename Uniq
     expect((instances.results ?? []).map((i) => i.id).sort()).toEqual(['default-r2', 'default-telegram']);
     db.close();
   });
+
+  it('enforces /d/chunk CORS, revoked-share 404, strict index/range binding, storage validation, and folders storageId', async () => {
+    const content = Buffer.from('chunk-security-e2e-payload-' + 'x'.repeat(2048));
+    const hash = sha256(content);
+
+    // Upload file via local/r2
+    const init = await apiJson<{ sessionId: string; directUploadUrl?: string }>('/api/uploads/init', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'sec-chunk-test.bin', size: content.length, mime: 'application/octet-stream', sha256: hash, driver: 'r2' }),
+    });
+    expect([200, 201]).toContain(init.status);
+    const sid = init.body.data.sessionId;
+    const put = await runtime.fetch(
+      new Request(init.body.data.directUploadUrl ? new URL(init.body.data.directUploadUrl, 'http://localhost').toString() : `http://localhost/api/uploads/${sid}/chunks/0`, {
+        method: 'PUT',
+        headers: { Cookie: cookie, 'Content-Type': 'application/octet-stream' },
+        body: content,
+      })
+    );
+    expect(put.status).toBe(200);
+    const comp = await apiJson<{ id?: string; file?: { id: string } }>(`/api/uploads/${sid}/complete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sha256: hash }),
+    });
+    expect([200, 201]).toContain(comp.status);
+    const fileId = (comp.body.data.file?.id ?? comp.body.data.id)!;
+
+    // 1. GET /api/folders must return non-null storageId
+    const folderList = await apiJson<{ files: Array<{ id: string; storageId: string | null }> }>('/api/folders');
+    expect(folderList.status).toBe(200);
+    const listed = folderList.body.data.files.find((x) => x.id === fileId);
+    expect(listed?.storageId).toBe('default-r2');
+
+    // 2. Create share & request download-plan
+    const sh = await apiJson<{ token?: string; share?: { token: string } }>('/api/shares', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fileId, expiresInHours: 1 }),
+    });
+    expect([200, 201]).toContain(sh.status);
+    const st = sh.body.data.token || sh.body.data.share!.token;
+
+    const spRes = await runtime.fetch(
+      new Request(`http://localhost/api/s/${st}/download-plan`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      })
+    );
+    expect(spRes.status).toBe(200);
+    const spJson = (await spRes.json()) as { data: { segments: Array<{ url: string; fallbackUrl?: string }> } };
+    const seg0 = spJson.data.segments[0]!;
+    const proxyUrl = seg0.fallbackUrl || seg0.url;
+
+    // 3. CORS preflight + GET with cross-origin Origin header
+    const optRes = await runtime.fetch(
+      new Request(proxyUrl, { method: 'OPTIONS', headers: { Origin: 'http://localhost:5173' } })
+    );
+    expect(optRes.status).toBe(204);
+    expect(optRes.headers.get('access-control-allow-origin')).toBe('http://localhost:5173');
+    expect(optRes.headers.get('access-control-expose-headers')).toContain('Content-Range');
+
+    const okChunk = await runtime.fetch(
+      new Request(proxyUrl, { headers: { Origin: 'http://localhost:5173' } })
+    );
+    expect(okChunk.status).toBe(200);
+    expect(okChunk.headers.get('access-control-allow-origin')).toBe('http://localhost:5173');
+    expect((await okChunk.arrayBuffer()).byteLength).toBe(content.length);
+
+    // 4. Tampering with ?start/&end or /:index must return 403
+    const baseNoQuery = proxyUrl.split('?')[0]!;
+    const badRange = await runtime.fetch(new Request(baseNoQuery + '?start=0&end=15'));
+    expect(badRange.status).toBe(403);
+    const badIndex = await runtime.fetch(new Request(baseNoQuery.replace(/\/\d+$/, '/99') + '?start=0&end=15'));
+    expect(badIndex.status).toBe(403);
+
+    // 5. Revoking share must immediately return 404/410 on /d/chunk
+    const rev = await apiJson(`/api/shares/${st}`, { method: 'DELETE' });
+    expect(rev.status).toBe(200);
+    const afterRevoke = await runtime.fetch(new Request(proxyUrl));
+    expect([404, 410]).toContain(afterRevoke.status);
+
+    // 6. Server-side required field validation on POST /api/admin/storages
+    const badCreateRes = await runtime.fetch(
+      new Request('http://localhost/api/admin/storages', {
+        method: 'POST',
+        headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'github', name: 'Empty GH', config: {} }),
+      })
+    );
+    expect(badCreateRes.status).toBe(400);
+    const badJson = (await badCreateRes.json()) as { error: { code: string; fields?: Record<string, string> } };
+    expect(badJson.error.code).toBe('VALIDATION_ERROR');
+    expect(badJson.error.fields?.repo).toBeTruthy();
+  });
 });

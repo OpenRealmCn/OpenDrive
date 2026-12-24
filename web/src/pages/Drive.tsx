@@ -540,28 +540,41 @@ export function Drive({ onNavigate, onLoggedOut }: Props) {
     setDownloadingId(file.id);
     setDownloadNote(`正在获取 ${file.name} 下载链接...`);
     try {
+      const runStandardDownload = () =>
+        downloadSegmentedWithFailover({
+          getDownloadUrl: (epId) => api.files.downloadUrl(file.id, { endpointId: epId }),
+          endpoints,
+          preferredEndpointId: selectedEndpointId || undefined,
+          onProgress: (_l, _t, txt) => setDownloadNote(`${file.name}: ${txt}`),
+        });
+
       if (isSwDownloadSupported() && file.size >= 8 * 1024 * 1024) {
         try {
           const plan = await api.files.downloadPlan(file.id);
-          const started = await startSwAcceleratedDownload(plan, (p) => {
-            if (p.done) {
-              setDownloadNote('');
-            } else {
-              const pct = p.totalBytes > 0 ? Math.round((p.bytesSent / p.totalBytes) * 100) : 0;
-              setDownloadNote(`${file.name}: 并发下载中 ${pct}%`);
+          const started = await startSwAcceleratedDownload(
+            plan,
+            (p) => {
+              if (p.done) {
+                setDownloadNote('');
+              } else {
+                const pct = p.totalBytes > 0 ? Math.round((p.bytesSent / p.totalBytes) * 100) : 0;
+                setDownloadNote(`${file.name}: 并发下载中 ${pct}%`);
+              }
+            },
+            () => {
+              setDownloadNote(`${file.name}: 并发下载中断，已自动切换为普通下载...`);
+              void runStandardDownload()
+                .catch((e) => setError(e instanceof Error ? e.message : '下载失败'))
+                .finally(() => setDownloadNote(''));
             }
-          });
+          );
           if (started) return;
+          setDownloadNote(`${file.name}: 加速通道不可用，已自动切换为普通下载...`);
         } catch {
-          // Fall back cleanly to standard downloader
+          setDownloadNote(`${file.name}: 加速通道初始化失败，已自动切换为普通下载...`);
         }
       }
-      await downloadSegmentedWithFailover({
-        getDownloadUrl: (epId) => api.files.downloadUrl(file.id, { endpointId: epId }),
-        endpoints,
-        preferredEndpointId: selectedEndpointId || undefined,
-        onProgress: (_l, _t, txt) => setDownloadNote(`${file.name}: ${txt}`),
-      });
+      await runStandardDownload();
     } catch (err) {
       setError(err instanceof Error ? err.message : '下载失败');
     } finally {

@@ -172,12 +172,20 @@ export class ModelScopeDriver implements StorageDriverV2 {
 
     const uploadAction = obj?.actions?.upload;
     if (uploadAction?.href) {
+      let sameOrigin = false;
+      try {
+        sameOrigin = new URL(uploadAction.href, this.apiBase).origin === new URL(this.apiBase).origin;
+      } catch {
+        sameOrigin = false;
+      }
+      const baseHeaders: Record<string, string> = {
+        ...(uploadAction.header ?? {}),
+        'Content-Length': String(input.size),
+      };
+      const putHeaders = sameOrigin ? this.authHeaders(baseHeaders) : baseHeaders;
       const putRes = await this.fetchImpl(uploadAction.href, {
         method: 'PUT',
-        headers: this.authHeaders({
-          ...(uploadAction.header ?? {}),
-          'Content-Length': String(input.size),
-        }),
+        headers: putHeaders,
         body: uploadBody as BodyInit,
         // @ts-expect-error duplex for streaming bodies in Node
         duplex: uploadBody instanceof ReadableStream ? 'half' : undefined,
@@ -274,16 +282,28 @@ export class ModelScopeDriver implements StorageDriverV2 {
           FilePath: slice.chunk.remoteId,
         });
         const dlUrl = `${this.apiBase}/api/v1/datasets/${this.repo}/repo?${qs.toString()}`;
-        const res = await this.fetchImpl(dlUrl, {
-          headers: this.authHeaders({
-            Range: `bytes=${slice.localStart}-${slice.localEnd}`,
-          }),
+        const rangeHeader = `bytes=${slice.localStart}-${slice.localEnd}`;
+        const firstRes = await this.fetchImpl(dlUrl, {
+          headers: this.authHeaders({ Range: rangeHeader }),
+          redirect: 'manual',
         });
-        if (!res.ok && res.status !== 206) {
-          await this.handleErrorResponse(res, `下载分片 ${slice.chunk.remoteId}`);
+        let dataRes = firstRes;
+        if (firstRes.status >= 300 && firstRes.status < 400) {
+          const location = firstRes.headers.get('location');
+          if (!location) {
+            throw new DriverError('transient', 'ModelScope 下载重定向缺少 Location 头', 502);
+          }
+          const targetUrl = new URL(location, dlUrl).toString();
+          const sameOrigin = new URL(targetUrl).origin === new URL(this.apiBase).origin;
+          dataRes = await this.fetchImpl(targetUrl, {
+            headers: sameOrigin ? this.authHeaders({ Range: rangeHeader }) : { Range: rangeHeader },
+          });
+        }
+        if (!dataRes.ok && dataRes.status !== 206) {
+          await this.handleErrorResponse(dataRes, `下载分片 ${slice.chunk.remoteId}`);
         }
         // normalizeUpstreamRangeStream handles ModelScope's non-standard HTTP 200 with exact Content-Length!
-        return normalizeUpstreamRangeStream(res, slice.localStart, slice.localEnd, slice.chunk.size);
+        return normalizeUpstreamRangeStream(dataRes, slice.localStart, slice.localEnd, slice.chunk.size);
       },
     });
   }

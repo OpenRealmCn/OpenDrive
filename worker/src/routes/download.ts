@@ -92,29 +92,174 @@ export function isCdnEndpointRequest(
 
 
 /**
+ * Resolves the allowed CORS origin for cross-origin Service Worker /d/chunk fetches.
+ * Allows APP_ORIGIN, WEBAUTHN_ORIGIN, and loopback dev origins.
+ */
+function resolveChunkCorsOrigin(env: Env, reqOrigin: string | undefined): string | null {
+  if (!reqOrigin) return null;
+  const normalized = reqOrigin.replace(/\/+$/, '');
+  const allowed = new Set<string>();
+  if (env.APP_ORIGIN) allowed.add(env.APP_ORIGIN.replace(/\/+$/, ''));
+  if (env.WEBAUTHN_ORIGIN) allowed.add(env.WEBAUTHN_ORIGIN.replace(/\/+$/, ''));
+  if (allowed.has(normalized)) return normalized;
+  try {
+    const u = new URL(normalized);
+    if (u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === '[::1]') {
+      return normalized;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function applyChunkCors(headers: Headers, env: Env, reqOrigin: string | undefined): void {
+  const allowed = resolveChunkCorsOrigin(env, reqOrigin);
+  if (allowed) {
+    headers.set('Access-Control-Allow-Origin', allowed);
+    headers.set('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+    headers.set('Access-Control-Allow-Headers', 'Range, If-None-Match');
+    headers.set('Access-Control-Expose-Headers', 'Content-Range, Content-Length, ETag, Accept-Ranges');
+    headers.set('Access-Control-Max-Age', '600');
+    headers.set('Vary', 'Origin');
+  }
+}
+
+function chunkJsonError(
+  env: Env,
+  reqOrigin: string | undefined,
+  code: string,
+  message: string,
+  status: number
+): Response {
+  const headers = new Headers({
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'private, no-store',
+  });
+  applyChunkCors(headers, env, reqOrigin);
+  return new Response(JSON.stringify({ ok: false, error: { code, message } }), {
+    status,
+    headers,
+  });
+}
+
+// Bounded per-plan chunk request budget so a single download-plan ticket cannot be abused unlimitedly
+const planChunkBudget = new Map<string, { count: number; exp: number }>();
+
+function consumePlanChunkBudget(planId: string, maxIdx: number, exp: number): boolean {
+  const now = Date.now();
+  if (planChunkBudget.size > 2000) {
+    for (const [k, v] of planChunkBudget.entries()) {
+      if (v.exp <= now) planChunkBudget.delete(k);
+    }
+  }
+  const maxAllowed = Math.max(16, (maxIdx + 1) * 6);
+  const existing = planChunkBudget.get(planId);
+  if (!existing || existing.exp <= now) {
+    planChunkBudget.set(planId, { count: 1, exp });
+    return true;
+  }
+  if (existing.count >= maxAllowed) {
+    return false;
+  }
+  existing.count += 1;
+  return true;
+}
+
+downloadRoutes.options('/chunk/:ticket/:index', (c) => {
+  const headers = new Headers();
+  applyChunkCors(headers, c.env, c.req.header('Origin'));
+  return new Response(null, { status: 204, headers });
+});
+
+/**
  * GET /d/chunk/:ticket/:index
  * Serves a single segment/chunk for Service Worker concurrent download assembly.
- * Supports intra-segment Range header for resume.
+ * Enforces:
+ * - Short-TTL HMAC ticket bound to file, storage, exact chunk index, and byte range
+ * - Live DB revalidation of file & share status (revoked/disabled/expired -> 404/410 immediately)
+ * - downloadRateLimit + per-IP downloadConcurrency + bounded per-plan request cap
+ * - Explicit CORS headers for cross-origin SW fetches
  */
-downloadRoutes.get('/chunk/:ticket/:index', async (c) => {
+downloadRoutes.on(['GET', 'HEAD'], '/chunk/:ticket/:index', downloadRateLimit, async (c) => {
+  const reqOrigin = c.req.header('Origin');
   const ticketRaw = c.req.param('ticket');
   const idx = Number(c.req.param('index'));
   if (!Number.isInteger(idx) || idx < 0) {
-    return jsonError(c, 'INVALID_CHUNK_INDEX', '无效的分片索引', 400);
+    return chunkJsonError(c.env, reqOrigin, 'INVALID_CHUNK_INDEX', '无效的分片索引', 400);
   }
 
   const ticket = await verifyChunkTicket(c.env, ticketRaw);
   if (!ticket) {
-    return jsonError(c, 'EXPIRED_TICKET', '分片下载凭证无效或已过期', 403);
+    return chunkJsonError(c.env, reqOrigin, 'EXPIRED_TICKET', '分片下载凭证无效或已过期', 403);
   }
 
+  // Strictly enforce bound chunk index
+  if (idx !== ticket.idx || idx > ticket.maxIdx) {
+    return chunkJsonError(c.env, reqOrigin, 'CHUNK_INDEX_MISMATCH', '分片索引与凭证不匹配', 403);
+  }
+
+  // If ?start= / ?end= are supplied, they MUST match the ticket's bound byte range
+  const rawQStart = c.req.query('start');
+  const rawQEnd = c.req.query('end');
+  if (rawQStart !== undefined || rawQEnd !== undefined) {
+    const qStart = Number(rawQStart);
+    const qEnd = Number(rawQEnd);
+    if (
+      !Number.isInteger(qStart) ||
+      !Number.isInteger(qEnd) ||
+      qStart !== ticket.s ||
+      qEnd !== ticket.e
+    ) {
+      return chunkJsonError(c.env, reqOrigin, 'CHUNK_RANGE_MISMATCH', '分片字节范围与凭证不匹配', 403);
+    }
+  }
+
+  // Bounded per-plan request budget
+  if (!consumePlanChunkBudget(ticket.pid, ticket.maxIdx, ticket.exp)) {
+    return chunkJsonError(c.env, reqOrigin, 'PLAN_QUOTA_EXCEEDED', '该下载凭证请求次数已达上限，请重新获取下载链接', 429);
+  }
+
+  // Live DB revalidation: share must still exist, be enabled, not revoked, and not expired
+  if (ticket.st) {
+    const share = await c.env.DB.prepare(
+      `SELECT token, target_type, file_id, folder_id, enabled, revoked_at, expires_at
+       FROM shares WHERE token = ?`
+    )
+      .bind(ticket.st)
+      .first<{
+        token: string;
+        target_type: 'file' | 'folder';
+        file_id: string | null;
+        folder_id: string | null;
+        enabled: number;
+        revoked_at: number | null;
+        expires_at: number | null;
+      }>();
+
+    if (!share || share.revoked_at !== null) {
+      return chunkJsonError(c.env, reqOrigin, 'SHARE_REVOKED', '分享链接不存在或已撤销', 404);
+    }
+    if (share.enabled === 0) {
+      return chunkJsonError(c.env, reqOrigin, 'SHARE_DISABLED', '该分享已被禁用', 410);
+    }
+    if (share.expires_at !== null && share.expires_at <= Date.now()) {
+      return chunkJsonError(c.env, reqOrigin, 'SHARE_EXPIRED', '分享链接已过期', 410);
+    }
+    if (share.target_type === 'file' && share.file_id !== ticket.fid) {
+      return chunkJsonError(c.env, reqOrigin, 'SHARE_MISMATCH', '文件不属于该分享', 403);
+    }
+  }
+
+  // Live DB revalidation: file must still exist and not be deleted
   const file = await c.env.DB.prepare(
-    `SELECT id, name, size, mime, driver, storage_id, storage_key, content_ref_id
+    `SELECT id, folder_id, name, size, mime, driver, storage_id, storage_key, content_ref_id
      FROM files WHERE id = ? AND status = 'ready' AND deleted_at IS NULL`
   )
     .bind(ticket.fid)
     .first<{
       id: string;
+      folder_id: string | null;
       name: string;
       size: number;
       mime: string;
@@ -125,131 +270,181 @@ downloadRoutes.get('/chunk/:ticket/:index', async (c) => {
     }>();
 
   if (!file) {
-    return jsonError(c, 'NOT_FOUND', '文件不存在', 404);
+    return chunkJsonError(c.env, reqOrigin, 'NOT_FOUND', '文件不存在或已删除', 404);
+  }
+
+  const ownerId = resolveContentOwnerId(file);
+  if (ownerId !== ticket.oid) {
+    return chunkJsonError(c.env, reqOrigin, 'TICKET_MISMATCH', '分片凭证与文件存储不匹配', 403);
+  }
+  const effectiveStorageId = file.storage_id || (file.driver === 'telegram' ? 'default-telegram' : 'default-r2');
+  if (effectiveStorageId !== ticket.sid) {
+    return chunkJsonError(c.env, reqOrigin, 'TICKET_MISMATCH', '分片凭证与存储实例不匹配', 403);
   }
 
   if (file.size === 0) {
-    return new Response(new Uint8Array(0), {
+    if (ticket.s !== 0 || ticket.e !== -1) {
+      return chunkJsonError(c.env, reqOrigin, 'CHUNK_RANGE_MISMATCH', '分片字节范围越界', 403);
+    }
+    const headers = new Headers({
+      'Content-Type': 'application/octet-stream',
+      'Content-Length': '0',
+      'Accept-Ranges': 'bytes',
+      'Cache-Control': 'private, no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+    });
+    applyChunkCors(headers, c.env, reqOrigin);
+    return new Response(c.req.method === 'HEAD' ? null : new Uint8Array(0), {
       status: 200,
-      headers: {
+      headers,
+    });
+  }
+
+  // Validate ticket byte bounds against current file size
+  if (ticket.s < 0 || ticket.e < ticket.s || ticket.e >= file.size) {
+    return chunkJsonError(c.env, reqOrigin, 'CHUNK_RANGE_MISMATCH', '分片字节范围越界', 403);
+  }
+
+  // Per-IP download concurrency limit
+  const clientIp = getClientIp(c);
+  if (!downloadConcurrency.acquire(clientIp)) {
+    return chunkJsonError(c.env, reqOrigin, 'TOO_MANY_CONCURRENT_DOWNLOADS', '当前并发下载数已达上限，请稍后重试', 429);
+  }
+
+  let released = false;
+  const releaseSlot = () => {
+    if (!released) {
+      released = true;
+      downloadConcurrency.release(clientIp);
+    }
+  };
+
+  try {
+    const driver = await getDriverForInstanceId(c.env, ticket.sid);
+    let segStart = ticket.s;
+    let segEnd = ticket.e;
+    let chunks: Array<{ chunkIndex: number; size: number; remoteId: string; remoteMeta?: string }> = [];
+
+    if (driver.capabilities.chunked) {
+      const rows = await c.env.DB.prepare(
+        'SELECT chunk_index, size, remote_id, remote_meta FROM file_chunks WHERE file_id = ? ORDER BY chunk_index ASC'
+      )
+        .bind(ownerId)
+        .all<{ chunk_index: number; size: number; remote_id: string; remote_meta: string | null }>();
+      const allChunks = (rows.results ?? []).map((r) => ({
+        chunkIndex: r.chunk_index,
+        size: r.size,
+        remoteId: r.remote_id,
+        remoteMeta: r.remote_meta ?? undefined,
+      }));
+      let offset = 0;
+      let found = false;
+      for (const ch of allChunks) {
+        if (ch.chunkIndex === idx) {
+          const expectedStart = offset;
+          const expectedEnd = offset + ch.size - 1;
+          if (expectedStart !== ticket.s || expectedEnd !== ticket.e) {
+            releaseSlot();
+            return chunkJsonError(c.env, reqOrigin, 'CHUNK_RANGE_MISMATCH', '分片边界与存储元数据不一致', 403);
+          }
+          segStart = expectedStart;
+          segEnd = expectedEnd;
+          found = true;
+          break;
+        }
+        offset += ch.size;
+      }
+      if (!found) {
+        releaseSlot();
+        return chunkJsonError(c.env, reqOrigin, 'CHUNK_NOT_FOUND', '分片不存在', 404);
+      }
+      chunks = allChunks;
+    }
+
+    const segLen = segEnd - segStart + 1;
+    const intraRangeHeader = c.req.header('Range');
+    let reqStart = segStart;
+    let reqEnd = segEnd;
+    let isSubRange = false;
+
+    if (intraRangeHeader) {
+      const parsed = parseRangeHeader(intraRangeHeader, segLen);
+      if (parsed.kind === 'invalid') {
+        releaseSlot();
+        const errHeaders = new Headers({ 'Content-Range': `bytes */${segLen}` });
+        applyChunkCors(errHeaders, c.env, reqOrigin);
+        return new Response('Range Not Satisfiable', { status: 416, headers: errHeaders });
+      }
+      if (parsed.kind === 'valid') {
+        reqStart = segStart + parsed.range.start;
+        reqEnd = segStart + parsed.range.end;
+        isSubRange = true;
+      }
+    }
+
+    if (c.req.method === 'HEAD') {
+      releaseSlot();
+      const headLen = reqEnd - reqStart + 1;
+      const headHeaders = new Headers({
         'Content-Type': 'application/octet-stream',
-        'Content-Length': '0',
+        'Content-Length': String(headLen),
         'Accept-Ranges': 'bytes',
         'Cache-Control': 'private, no-store',
         'X-Content-Type-Options': 'nosniff',
         'Referrer-Policy': 'no-referrer',
-      },
-    });
-  }
-
-  const ownerId = resolveContentOwnerId(file);
-  const driver = await getDriverForInstanceId(c.env, ticket.sid);
-
-  let segStart = 0;
-  let segEnd = file.size - 1;
-  let chunks: Array<{ chunkIndex: number; size: number; remoteId: string; remoteMeta?: string }> = [];
-
-  if (driver.capabilities.chunked) {
-    const rows = await c.env.DB.prepare(
-      'SELECT chunk_index, size, remote_id, remote_meta FROM file_chunks WHERE file_id = ? ORDER BY chunk_index ASC'
-    )
-      .bind(ownerId)
-      .all<{ chunk_index: number; size: number; remote_id: string; remote_meta: string | null }>();
-    const allChunks = (rows.results ?? []).map((r) => ({
-      chunkIndex: r.chunk_index,
-      size: r.size,
-      remoteId: r.remote_id,
-      remoteMeta: r.remote_meta ?? undefined,
-    }));
-    let offset = 0;
-    let found = false;
-    for (const ch of allChunks) {
-      if (ch.chunkIndex === idx) {
-        segStart = offset;
-        segEnd = offset + ch.size - 1;
-        found = true;
-        break;
-      }
-      offset += ch.size;
-    }
-    if (!found) {
-      return jsonError(c, 'CHUNK_NOT_FOUND', '分片不存在', 404);
-    }
-    chunks = allChunks;
-  } else {
-    const qStart = Number(c.req.query('start'));
-    const qEnd = Number(c.req.query('end'));
-    if (Number.isInteger(qStart) && Number.isInteger(qEnd) && qStart >= 0 && qEnd >= qStart && qEnd < file.size) {
-      segStart = qStart;
-      segEnd = qEnd;
-    } else {
-      const segSize = 16 * 1024 * 1024;
-      segStart = idx * segSize;
-      segEnd = Math.min(file.size - 1, segStart + segSize - 1);
-      if (segStart >= file.size) {
-        return jsonError(c, 'CHUNK_NOT_FOUND', '分片范围越界', 404);
-      }
-    }
-  }
-
-  const segLen = segEnd - segStart + 1;
-  const intraRangeHeader = c.req.header('Range');
-  let reqStart = segStart;
-  let reqEnd = segEnd;
-  let isSubRange = false;
-
-  if (intraRangeHeader) {
-    const parsed = parseRangeHeader(intraRangeHeader, segLen);
-    if (parsed.kind === 'invalid') {
-      return new Response('Range Not Satisfiable', {
-        status: 416,
-        headers: { 'Content-Range': `bytes */${segLen}` },
       });
+      if (isSubRange) {
+        headHeaders.set('Content-Range', `bytes ${reqStart - segStart}-${reqEnd - segStart}/${segLen}`);
+      }
+      applyChunkCors(headHeaders, c.env, reqOrigin);
+      return new Response(null, { status: isSubRange ? 206 : 200, headers: headHeaders });
     }
-    if (parsed.kind === 'valid') {
-      reqStart = segStart + parsed.range.start;
-      reqEnd = segStart + parsed.range.end;
-      isSubRange = true;
+
+    const { stream, actualRange } = await driver.openDownloadStream({
+      file: {
+        id: ownerId,
+        size: file.size,
+        mime: file.mime,
+        storageKey: file.storage_key || `files/${ownerId}`,
+      },
+      chunks,
+      range: { start: reqStart, end: reqEnd },
+      maxChunks: 1,
+    });
+
+    const outLen = actualRange.end - actualRange.start + 1;
+    const headers = new Headers({
+      'Content-Type': 'application/octet-stream',
+      'Content-Length': String(outLen),
+      'Accept-Ranges': 'bytes',
+      'Cache-Control': 'private, no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+    });
+
+    if (isSubRange) {
+      const localStart = actualRange.start - segStart;
+      const localEnd = actualRange.end - segStart;
+      headers.set('Content-Range', `bytes ${localStart}-${localEnd}/${segLen}`);
     }
+    applyChunkCors(headers, c.env, reqOrigin);
+
+    await recordQuotaDelta(c.env.DB, {
+      workerRequests: 1,
+      r2ClassB: driver.type === 'r2' ? 1 : 0,
+    }).catch(() => {});
+
+    const trackedStream = wrapStreamWithRelease(stream, releaseSlot);
+    return new Response(trackedStream, {
+      status: isSubRange ? 206 : 200,
+      headers,
+    });
+  } catch (err) {
+    releaseSlot();
+    console.error('Chunk download stream error:', redactSensitiveError(err));
+    return chunkJsonError(c.env, reqOrigin, 'UPSTREAM_ERROR', '分片下载上游读取失败，请稍后重试', 502);
   }
-
-  const { stream, actualRange } = await driver.openDownloadStream({
-    file: {
-      id: ownerId,
-      size: file.size,
-      mime: file.mime,
-      storageKey: file.storage_key || `files/${ownerId}`,
-    },
-    chunks,
-    range: { start: reqStart, end: reqEnd },
-    maxChunks: 1,
-  });
-
-  const outLen = actualRange.end - actualRange.start + 1;
-  const headers = new Headers({
-    'Content-Type': 'application/octet-stream',
-    'Content-Length': String(outLen),
-    'Accept-Ranges': 'bytes',
-    'Cache-Control': 'private, no-store',
-    'X-Content-Type-Options': 'nosniff',
-    'Referrer-Policy': 'no-referrer',
-  });
-
-  if (isSubRange) {
-    const localStart = actualRange.start - segStart;
-    const localEnd = actualRange.end - segStart;
-    headers.set('Content-Range', `bytes ${localStart}-${localEnd}/${segLen}`);
-  }
-
-  await recordQuotaDelta(c.env.DB, {
-    workerRequests: 1,
-    r2ClassB: driver.type === 'r2' ? 1 : 0,
-  }).catch(() => {});
-
-  return new Response(stream, {
-    status: isSubRange ? 206 : 200,
-    headers,
-  });
 });
 
 downloadRoutes.on(['GET', 'HEAD'], '/:fileId', downloadRateLimit, async (c) => {

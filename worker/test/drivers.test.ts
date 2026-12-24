@@ -64,7 +64,7 @@ const dummyEnv = { SESSION_SECRET: 'test-session-secret-1234567890' } as unknown
 describe('Driver framework primitives', () => {
   it('encrypts and decrypts storage secrets with AES-256-GCM and errors cleanly on SESSION_SECRET change', async () => {
     const ct = await encryptStorageSecret('secret-key-A', 'hf_super_secret_token_123');
-    expect(ct.startsWith('v1:')).toBe(true);
+    expect(ct.startsWith('v2s:')).toBe(true);
     expect(ct).not.toContain('hf_super_secret_token_123');
 
     const pt = await decryptStorageSecret('secret-key-A', ct);
@@ -833,5 +833,277 @@ describe('FeishuDriveDriver against local mock server', () => {
     // Delete
     await driver.deleteObject({ storageKey: 'feishu:fld_root:f-fs-1', chunks: [{ remoteId: up.remoteId }] });
     expect(driveFiles.size).toBe(0);
+  });
+});
+
+describe('Review-3 security & driver fixes', () => {
+  it('AES-256-GCM binds AAD to (instanceId, field), supports HKDF key versioning & rotation, and decrypts legacy v1', async () => {
+    const keysV1 = { SESSION_SECRET: 'session-secret-001', STORAGE_ENC_KEY: 'enc-key-alpha' };
+    const ct = await encryptStorageSecret(keysV1, 'super-secret-token', {
+      instanceId: 'inst-a',
+      field: 'token',
+    });
+    expect(ct.startsWith('v2e:')).toBe(true);
+
+    // Correct AAD decrypts
+    const pt = await decryptStorageSecret(keysV1, ct, { instanceId: 'inst-a', field: 'token' });
+    expect(pt).toBe('super-secret-token');
+
+    // Wrong instanceId or field fails GCM AAD check!
+    await expect(
+      decryptStorageSecret(keysV1, ct, { instanceId: 'inst-b', field: 'token' })
+    ).rejects.toThrow();
+    await expect(
+      decryptStorageSecret(keysV1, ct, { instanceId: 'inst-a', field: 'appSecret' })
+    ).rejects.toThrow();
+
+    // Key rotation via STORAGE_ENC_KEY_PREV decrypts old v2e ciphertext and re-encrypts with new key
+    const rotated = {
+      SESSION_SECRET: 'session-secret-001',
+      STORAGE_ENC_KEY: 'enc-key-beta',
+      STORAGE_ENC_KEY_PREV: 'enc-key-alpha',
+    };
+    const ptRot = await decryptStorageSecret(rotated, ct, { instanceId: 'inst-a', field: 'token' });
+    expect(ptRot).toBe('super-secret-token');
+
+    // Fallback to SESSION_SECRET (v2s:) when STORAGE_ENC_KEY is unset
+    const ctFallback = await encryptStorageSecret({ SESSION_SECRET: 'session-secret-001' }, 'fallback-val', {
+      instanceId: 'inst-c',
+      field: 'token',
+    });
+    expect(ctFallback.startsWith('v2s:')).toBe(true);
+    expect(
+      await decryptStorageSecret({ SESSION_SECRET: 'session-secret-001' }, ctFallback, {
+        instanceId: 'inst-c',
+        field: 'token',
+      })
+    ).toBe('fallback-val');
+  });
+
+  it('ModelScope never sends Authorization or Cookie to cross-origin presigned LFS PUT URLs', async () => {
+    let seenAuthHeader: string | null = null;
+    let seenCookieHeader: string | null = null;
+    const ossServer = http.createServer((req, res) => {
+      seenAuthHeader = (req.headers['authorization'] as string) || null;
+      seenCookieHeader = (req.headers['cookie'] as string) || null;
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        res.writeHead(200);
+        res.end('ok');
+      });
+    });
+    await new Promise<void>((r) => ossServer.listen(0, '127.0.0.1', r));
+    const ossPort = (ossServer.address() as { port: number }).port;
+
+    const apiServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        if (req.url?.includes('/info/lfs/objects/batch')) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              transfer: 'basic',
+              objects: [
+                {
+                  oid: 'abc',
+                  size: 11,
+                  actions: {
+                    upload: {
+                      href: `http://127.0.0.1:${ossPort}/oss-presigned/put-object?Signature=xyz`,
+                      header: { 'x-oss-meta': 'test' },
+                    },
+                  },
+                },
+              ],
+            })
+          );
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ Code: 200 }));
+      });
+    });
+    await new Promise<void>((r) => apiServer.listen(0, '127.0.0.1', r));
+    const apiPort = (apiServer.address() as { port: number }).port;
+
+    try {
+      const drv = new ModelScopeDriver({
+        env: { SESSION_SECRET: 's', MODELSCOPE_API_BASE: `http://127.0.0.1:${apiPort}` } as never,
+        instance: {
+          id: 'ms-sec',
+          type: 'modelscope',
+          name: 'MS Sec',
+          enabled: 1,
+          read_only: 0,
+          priority: 50,
+          config_json: JSON.stringify({ repo: 'u/ds', apiBase: `http://127.0.0.1:${apiPort}` }),
+          secret_refs_json: '{}',
+          capacity_bytes: null,
+          hard_limit_bytes: null,
+          max_file_bytes: null,
+          used_bytes_cached: 0,
+          object_count_cached: 0,
+          health_status: 'unknown',
+          health_message: null,
+          health_checked_at: null,
+          created_at: 0,
+          updated_at: 0,
+        },
+        config: { repo: 'u/ds', apiBase: `http://127.0.0.1:${apiPort}` },
+        secrets: { token: 'ms-secret-token', sessionCookie: 'ms-cookie-val' },
+        fetch,
+      });
+
+      const payload = new TextEncoder().encode('hello world');
+      await drv.uploadChunk({
+        fileId: 'f1',
+        storageKey: 'files/f1',
+        chunkIndex: 0,
+        size: payload.byteLength,
+        body: payload.buffer,
+      });
+
+      expect(seenAuthHeader).toBeNull();
+      expect(seenCookieHeader).toBeNull();
+    } finally {
+      ossServer.close();
+      apiServer.close();
+    }
+  });
+
+  it('GitHub paginates releases and regex-escapes tagPrefix; HuggingFace sends hash_algo sha256', async () => {
+    const pagesSeen: number[] = [];
+    let hfBatchBody: Record<string, unknown> | null = null;
+
+    const server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        if (req.url?.includes('/releases?')) {
+          const u = new URL(req.url, 'http://127.0.0.1');
+          const page = Number(u.searchParams.get('page') || '1');
+          pagesSeen.push(page);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          if (page === 1) {
+            // Full page of 100 unrelated releases
+            res.end(
+              JSON.stringify(
+                Array.from({ length: 100 }, (_, i) => ({
+                  id: 1000 + i,
+                  tag_name: `other-${i}`,
+                  assets: [],
+                }))
+              )
+            );
+          } else {
+            // Page 2 has our regex-special tagPrefix release!
+            res.end(
+              JSON.stringify([
+                { id: 2001, tag_name: 'od.store[1]-0001', assets: [] },
+              ])
+            );
+          }
+          return;
+        }
+        if (req.url?.includes('/releases/2001/assets')) {
+          res.writeHead(201, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ id: 999, name: 'c0', size: 4 }));
+          return;
+        }
+        if (req.url?.includes('/info/lfs/objects/batch')) {
+          hfBatchBody = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ transfer: 'basic', objects: [{ oid: 'x', size: 4 }] }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{}');
+      });
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    const port = (server.address() as { port: number }).port;
+
+    try {
+      const gh = new GitHubReleaseDriver({
+        env: { SESSION_SECRET: 's', GITHUB_API_BASE: `http://127.0.0.1:${port}`, GITHUB_UPLOADS_BASE: `http://127.0.0.1:${port}` } as never,
+        instance: {
+          id: 'gh-pag',
+          type: 'github',
+          name: 'GH Pag',
+          enabled: 1,
+          read_only: 0,
+          priority: 50,
+          config_json: '{}',
+          secret_refs_json: '{}',
+          capacity_bytes: null,
+          hard_limit_bytes: null,
+          max_file_bytes: null,
+          used_bytes_cached: 0,
+          object_count_cached: 0,
+          health_status: 'unknown',
+          health_message: null,
+          health_checked_at: null,
+          created_at: 0,
+          updated_at: 0,
+        },
+        config: {
+          owner: 'o',
+          repo: 'r',
+          tagPrefix: 'od.store[1]',
+          apiBase: `http://127.0.0.1:${port}`,
+          uploadBase: `http://127.0.0.1:${port}`,
+        },
+        secrets: { token: 'gh-tok' },
+        fetch,
+      });
+      const r = await gh.uploadChunk({
+        fileId: 'f',
+        storageKey: 'files/f',
+        chunkIndex: 0,
+        size: 4,
+        body: new Uint8Array([1, 2, 3, 4]).buffer,
+      });
+      expect(pagesSeen).toEqual([1, 2]);
+      expect(r.remoteId).toBe('999');
+
+      const hf = new HuggingFaceDriver({
+        env: { SESSION_SECRET: 's', HF_API_BASE: `http://127.0.0.1:${port}` } as never,
+        instance: {
+          id: 'hf-algo',
+          type: 'huggingface',
+          name: 'HF Algo',
+          enabled: 1,
+          read_only: 0,
+          priority: 50,
+          config_json: '{}',
+          secret_refs_json: '{}',
+          capacity_bytes: null,
+          hard_limit_bytes: null,
+          max_file_bytes: null,
+          used_bytes_cached: 0,
+          object_count_cached: 0,
+          health_status: 'unknown',
+          health_message: null,
+          health_checked_at: null,
+          created_at: 0,
+          updated_at: 0,
+        },
+        config: { repo: 'o/ds', apiBase: `http://127.0.0.1:${port}` },
+        secrets: { token: 'hf-tok' },
+        fetch,
+      });
+      await hf.uploadChunk({
+        fileId: 'f',
+        storageKey: 'files/f',
+        chunkIndex: 0,
+        size: 4,
+        body: new Uint8Array([1, 2, 3, 4]).buffer,
+      });
+      expect((hfBatchBody as Record<string, unknown> | null)?.hash_algo).toBe('sha256');
+    } finally {
+      server.close();
+    }
   });
 });

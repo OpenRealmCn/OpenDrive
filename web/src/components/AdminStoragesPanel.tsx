@@ -87,6 +87,7 @@ export function AdminStoragesPanel({ onToast }: Props) {
   const [secretEnvNames, setSecretEnvNames] = useState<Record<string, string>>({});
   const [secretPlainValues, setSecretPlainValues] = useState<Record<string, string>>({});
   const [submitting, setSubmitting] = useState(false);
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
 
   // Add Route Dialog state
   const [routeDialogOpen, setRouteDialogOpen] = useState(false);
@@ -127,6 +128,7 @@ export function AdminStoragesPanel({ onToast }: Props) {
     const t = presetType || 'huggingface';
     const meta = typeMetaMap.get(t);
     setEditing(null);
+    setFieldErrors({});
     setSelectedType(t);
     setName(meta ? meta.label : '');
     setPriority('50');
@@ -203,25 +205,28 @@ export function AdminStoragesPanel({ onToast }: Props) {
   };
 
   const handleSaveInstance = async () => {
+    const errs: Record<string, string> = {};
     if (!name.trim()) {
-      onToast('请填写实例名称');
+      errs._name = '实例名称不能为空';
+    }
+    const meta = typeMetaMap.get(selectedType);
+    const cfg: Record<string, unknown> = {};
+    for (const f of meta?.configSchema ?? []) {
+      const raw = (configValues[f.key] ?? '').trim();
+      if (f.required && !raw) {
+        errs[f.key] = `${f.label}不能为空`;
+      } else if (raw !== '') {
+        cfg[f.key] = f.type === 'number' ? Number(raw) : raw;
+      }
+    }
+    if (Object.keys(errs).length > 0) {
+      setFieldErrors(errs);
+      onToast(Object.values(errs)[0] || '请检查必填项');
       return;
     }
+    setFieldErrors({});
     setSubmitting(true);
     try {
-      const meta = typeMetaMap.get(selectedType);
-      const cfg: Record<string, unknown> = {};
-      for (const f of meta?.configSchema ?? []) {
-        const raw = (configValues[f.key] ?? '').trim();
-        if (f.required && !raw) {
-          onToast(`请填写必填项：${f.label}`);
-          setSubmitting(false);
-          return;
-        }
-        if (raw !== '') {
-          cfg[f.key] = f.type === 'number' ? Number(raw) : raw;
-        }
-      }
 
       const secretsPayload: Record<string, { mode: 'env' | 'enc' | 'keep'; envName?: string; value?: string }> = {};
       for (const s of meta?.secretFields ?? []) {
@@ -635,10 +640,26 @@ export function AdminStoragesPanel({ onToast }: Props) {
               </Alert>
             )}
 
+            {selectedType === 'github' && (
+              <Alert severity="warning" variant="outlined">
+                <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                  GitHub 服务条款（ToS / Acceptable Use）风险提示
+                </Typography>
+                <Typography variant="caption" sx={{ display: 'block', mt: 0.5 }}>
+                  GitHub 官方条款禁止将 GitHub Releases 用作通用网盘或大流量图床/分发仓库；请务必使用私有仓库、限制写入配额与频率，仅用于个人低频归档备份，避免触发账号风控或封禁。
+                </Typography>
+              </Alert>
+            )}
+
             <TextField
               label="实例名称"
               value={name}
-              onChange={(e) => setName(e.target.value)}
+              onChange={(e) => {
+                setName(e.target.value);
+                if (fieldErrors._name) setFieldErrors((p) => ({ ...p, _name: '' }));
+              }}
+              error={Boolean(fieldErrors._name)}
+              helperText={fieldErrors._name || undefined}
               fullWidth
               size="small"
               required
@@ -690,11 +711,13 @@ export function AdminStoragesPanel({ onToast }: Props) {
                 type={field.type === 'number' ? 'number' : 'text'}
                 required={field.required}
                 placeholder={field.placeholder}
-                helperText={field.helpText}
+                error={Boolean(fieldErrors[field.key])}
+                helperText={fieldErrors[field.key] || field.helpText}
                 value={configValues[field.key] ?? ''}
-                onChange={(e) =>
-                  setConfigValues((prev) => ({ ...prev, [field.key]: e.target.value }))
-                }
+                onChange={(e) => {
+                  setConfigValues((prev) => ({ ...prev, [field.key]: e.target.value }));
+                  if (fieldErrors[field.key]) setFieldErrors((p) => ({ ...p, [field.key]: '' }));
+                }}
                 fullWidth
                 size="small"
               />
