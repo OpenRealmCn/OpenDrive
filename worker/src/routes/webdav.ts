@@ -2,7 +2,7 @@ import { audit } from '../utils/audit';
 import { deleteFileWithRefCount } from '../utils/dedup';
 import { TG_CHUNK_SIZE, type DriverId } from '@shared/types';
 import { Hono, type Context } from 'hono';
-import { getDriverById, selectUploadDriver, StorageQuotaError } from '../drivers/router';
+import { getDriverForFile, selectUploadDriverV2, StorageQuotaError } from '../drivers/router';
 import { isTruthyEnv, type Env } from '../env';
 import { getClientIp } from '../middleware/auth';
 import {
@@ -47,7 +47,9 @@ interface FileRow {
   mime: string;
   sha256: string | null;
   driver: DriverId;
+  storage_id?: string | null;
   storage_key: string | null;
+  content_ref_id?: string | null;
   chunk_size: number;
   chunk_count: number;
   created_at: number;
@@ -266,7 +268,7 @@ async function copySingleFile(
   const newStorageKey = `files/${newId}`;
   const now = Date.now();
 
-  if (src.driver === 'r2') {
+  if (src.driver === 'r2' || src.driver === 'local') {
     const srcKey = src.storage_key || `files/${src.id}`;
     const obj = await env.R2_BUCKET.get(srcKey);
     if (!obj || !obj.body) {
@@ -584,11 +586,13 @@ async function handleGetOrHead(
 
   let chunks: Array<{ chunkIndex: number; size: number; remoteId: string; remoteMeta?: string }> =
     [];
-  if (file.driver === 'telegram') {
+  const driver = await getDriverForFile(c.env, file);
+  if (driver.capabilities.chunked) {
+    const ownerIdForRead = file.content_ref_id || file.id;
     const rows = await c.env.DB.prepare(
       'SELECT chunk_index, size, remote_id, remote_meta FROM file_chunks WHERE file_id = ? ORDER BY chunk_index ASC'
     )
-      .bind(file.id)
+      .bind(ownerIdForRead)
       .all<{ chunk_index: number; size: number; remote_id: string; remote_meta: string | null }>();
     chunks = (rows.results ?? []).map((r) => ({
       chunkIndex: r.chunk_index,
@@ -597,8 +601,6 @@ async function handleGetOrHead(
       remoteMeta: r.remote_meta ?? undefined,
     }));
   }
-
-  const driver = getDriverById(c.env, file.driver);
   const { stream, actualRange } = await driver.openDownloadStream({
     file: {
       id: file.id,
@@ -657,7 +659,7 @@ async function handlePut(c: Context<{ Bindings: Env }>, segments: string[]): Pro
 
   let driver;
   try {
-    driver = await selectUploadDriver(c.env, 'auto', knownSize ?? 0);
+    driver = await selectUploadDriverV2(c.env, { requested: 'auto', totalSize: knownSize ?? 0, mime, fileName: safeName, folderId: parentFolderId });
   } catch (err) {
     if (err instanceof StorageQuotaError) {
       return new Response(err.message, { status: err.status });
@@ -673,7 +675,7 @@ async function handlePut(c: Context<{ Bindings: Env }>, segments: string[]): Pro
   let chunkSize = 0;
   let chunkCount = 1;
 
-  if (driver.id === 'r2') {
+  if (driver.type === 'r2' || driver.type === 'local') {
     if (knownSize === 0) {
       const empty = new Uint8Array(0);
       await c.env.R2_BUCKET.put(storageKey, empty, { httpMetadata: { contentType: mime } });

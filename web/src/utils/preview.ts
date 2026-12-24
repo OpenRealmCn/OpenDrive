@@ -281,7 +281,36 @@ export function blockRemoteMarkdownImages(html: string, origin?: string): Markdo
       const candidates = m[1]!.toLowerCase() === 'srcset' ? val.split(',').map((p) => p.trim().split(/\s+/)[0] ?? '') : [val];
       if (candidates.some((c) => isRemoteImageSrc(c, origin))) remote = true;
     }
-    if (!remote) return tag;
+    if (!remote) {
+      // Review follow-up: non-resolvable relative-path <img> (e.g. <img src="x"> or ./img.png)
+      // would render as a broken image in the preview modal -> render an inert placeholder instead.
+      if (/^<img\b/i.test(tag)) {
+        const srcM = /\ssrc\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/i.exec(tag);
+        let srcVal = srcM ? srcM[1] ?? '' : '';
+        if (srcVal.startsWith('"') || srcVal.startsWith("'")) srcVal = srcVal.slice(1, -1);
+        const cleanSrc = decodeAttr(srcVal).trim();
+        const isResolvable =
+          !cleanSrc ||
+          /^data:image\//i.test(cleanSrc) ||
+          /^blob:/i.test(cleanSrc) ||
+          /^https?:\/\//i.test(cleanSrc) ||
+          (cleanSrc.startsWith('/') && !cleanSrc.startsWith('//'));
+        if (!isResolvable) {
+          const altM = /\salt\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/i.exec(tag);
+          let alt = altM ? altM[1] ?? '' : '';
+          if (alt.startsWith('"') || alt.startsWith("'")) alt = alt.slice(1, -1);
+          const label = alt ? alt + '（相对路径图片：' + cleanSrc + '）' : '相对路径图片：' + cleanSrc;
+          return (
+            '<span class="od-relative-img-placeholder" role="img" aria-label="' +
+            escapeAttr(label) +
+            '" style="display:inline-block;padding:2px 8px;border:1px solid currentColor;border-radius:4px;opacity:.7;font-size:.85em">🖼 ' +
+            escapeHtml(label) +
+            '</span>'
+          );
+        }
+      }
+      return tag;
+    }
     if (/^<source/i.test(tag)) return '';
     blockedCount++;
     const altM = /\salt\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/i.exec(tag);

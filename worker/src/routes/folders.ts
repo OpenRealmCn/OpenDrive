@@ -1,3 +1,4 @@
+import type { DriverId } from '@shared/types';
 import { audit } from '../utils/audit';
 import type { FileItem, FolderItem } from '@shared/types';
 import { Hono } from 'hono';
@@ -25,7 +26,8 @@ interface FileRow {
   size: number;
   mime: string;
   sha256: string | null;
-  driver: 'r2' | 'telegram' | 'b2';
+  driver: DriverId;
+  storage_id?: string | null;
   storage_key: string | null;
   chunk_size: number;
   chunk_count: number;
@@ -53,6 +55,7 @@ function mapFile(row: FileRow): FileItem {
     mime: row.mime,
     sha256: row.sha256,
     driver: row.driver,
+    storageId: row.storage_id ?? null,
     chunkSize: row.chunk_size,
     chunkCount: row.chunk_count,
     status: row.status,

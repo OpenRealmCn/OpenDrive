@@ -23,6 +23,9 @@ export const BACKUP_TABLES = [
   'totp_recovery_codes',
   'audit_logs',
   'alert_notifications',
+  'storage_instances',
+  'storage_routes',
+  'storage_secrets',
 ] as const;
 
 export type BackupTableName = (typeof BACKUP_TABLES)[number];

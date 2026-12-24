@@ -1,12 +1,14 @@
 import type { DedupStats, DriverId, FileItem, UploadDriverChoice } from '@shared/types';
-import { getDriverById } from '../drivers/router';
+import { defaultStorageIdForDriver, getDriverForFile } from '../drivers/router';
 import type { Env } from '../env';
+import { resolveUniqueFileName } from './filename';
 
 export interface DedupCandidateRow {
   id: string;
   size: number;
   sha256: string;
   driver: DriverId;
+  storage_id: string | null;
   storage_key: string | null;
   chunk_size: number;
   chunk_count: number;
@@ -57,7 +59,7 @@ export async function verifyCandidateStorageIntact(
   candidate: DedupCandidateRow
 ): Promise<boolean> {
   const ownerId = resolveContentOwnerId(candidate);
-  if (candidate.driver === 'r2') {
+  if (candidate.driver === 'r2' || candidate.driver === 'local') {
     if (!env.R2_BUCKET) return false;
     const key = candidate.storage_key || `files/${ownerId}`;
     try {
@@ -67,23 +69,20 @@ export async function verifyCandidateStorageIntact(
       return false;
     }
   }
-  if (candidate.driver === 'telegram') {
-    const row = await env.DB.prepare(
-      `SELECT COUNT(*) AS cnt, COALESCE(SUM(size), 0) AS total
-       FROM file_chunks
-       WHERE file_id = ?`
-    )
-      .bind(ownerId)
-      .first<{ cnt: number; total: number }>();
-    const cnt = Number(row?.cnt ?? 0);
-    const total = Number(row?.total ?? 0);
-    if (candidate.size === 0) {
-      // Empty Telegram files are stored without chunks
-      return cnt === 0;
-    }
-    return cnt > 0 && cnt === candidate.chunk_count && total === candidate.size;
+  // All chunked drivers (telegram, github, huggingface, modelscope, feishu_drive)
+  const row = await env.DB.prepare(
+    `SELECT COUNT(*) AS cnt, COALESCE(SUM(size), 0) AS total
+     FROM file_chunks
+     WHERE file_id = ?`
+  )
+    .bind(ownerId)
+    .first<{ cnt: number; total: number }>();
+  const cnt = Number(row?.cnt ?? 0);
+  const total = Number(row?.total ?? 0);
+  if (candidate.size === 0) {
+    return cnt === 0;
   }
-  return Boolean(candidate.storage_key);
+  return cnt > 0 && cnt === candidate.chunk_count && total === candidate.size;
 }
 
 export async function tryInstantUpload(
@@ -95,6 +94,7 @@ export async function tryInstantUpload(
     mime: string;
     sha256: string;
     requestedDriver: UploadDriverChoice;
+    storageId?: string;
   }
 ): Promise<FileItem | null> {
   const normalizedSha = input.sha256.trim().toLowerCase();
@@ -103,7 +103,7 @@ export async function tryInstantUpload(
   }
 
   const rows = await env.DB.prepare(
-    `SELECT id, size, sha256, driver, storage_key, chunk_size, chunk_count, content_ref_id
+    `SELECT id, size, sha256, driver, storage_id, storage_key, chunk_size, chunk_count, content_ref_id
      FROM files
      WHERE sha256 = ? AND size = ? AND status = 'ready' AND deleted_at IS NULL
      ORDER BY created_at DESC
@@ -115,11 +115,21 @@ export async function tryInstantUpload(
   const candidates = (rows.results ?? []).slice();
   if (candidates.length === 0) return null;
 
-  // Prefer the requested driver when specified, while still allowing cross-driver dedup
-  if (input.requestedDriver === 'r2' || input.requestedDriver === 'telegram') {
+  // Prefer the requested storageId or driver when specified
+  if (input.storageId || (input.requestedDriver && input.requestedDriver !== 'auto')) {
     candidates.sort((a, b) => {
-      const aMatch = a.driver === input.requestedDriver ? 0 : 1;
-      const bMatch = b.driver === input.requestedDriver ? 0 : 1;
+      const aMatch =
+        (input.storageId && a.storage_id === input.storageId) ||
+        a.driver === input.requestedDriver ||
+        a.storage_id === input.requestedDriver
+          ? 0
+          : 1;
+      const bMatch =
+        (input.storageId && b.storage_id === input.storageId) ||
+        b.driver === input.requestedDriver ||
+        b.storage_id === input.requestedDriver
+          ? 0
+          : 1;
       return aMatch - bMatch;
     });
   }
@@ -131,23 +141,27 @@ export async function tryInstantUpload(
     const ownerId = resolveContentOwnerId(cand);
     const newId = crypto.randomUUID();
     const now = Date.now();
-    const storageKey = cand.storage_key || (cand.driver === 'r2' ? `files/${ownerId}` : null);
+    const storageId = cand.storage_id || defaultStorageIdForDriver(cand.driver);
+    const storageKey =
+      cand.storage_key || (cand.driver === 'r2' || cand.driver === 'local' ? `files/${ownerId}` : null);
+    const uniqueName = await resolveUniqueFileName(env.DB, input.folderId, input.name);
 
     await env.DB.prepare(
       `INSERT INTO files (
-         id, folder_id, name, size, mime, sha256, driver, storage_key,
+         id, folder_id, name, size, mime, sha256, driver, storage_id, storage_key,
          chunk_size, chunk_count, status, content_ref_id, created_at, updated_at
        )
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', ?, ?, ?)`
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', ?, ?, ?)`
     )
       .bind(
         newId,
         input.folderId,
-        input.name,
+        uniqueName,
         cand.size,
         input.mime,
         normalizedSha,
         cand.driver,
+        storageId,
         storageKey,
         cand.chunk_size,
         cand.chunk_count,
@@ -160,11 +174,12 @@ export async function tryInstantUpload(
     return {
       id: newId,
       folderId: input.folderId,
-      name: input.name,
+      name: uniqueName,
       size: cand.size,
       mime: input.mime,
       sha256: normalizedSha,
       driver: cand.driver,
+      storageId,
       chunkSize: cand.chunk_size,
       chunkCount: cand.chunk_count,
       status: 'ready',
@@ -185,7 +200,7 @@ export async function deleteFileWithRefCount(
   driver?: DriverId;
 }> {
   const existing = await env.DB.prepare(
-    `SELECT id, driver, storage_key, content_ref_id
+    `SELECT id, driver, storage_id, storage_key, content_ref_id
      FROM files
      WHERE id = ? AND deleted_at IS NULL`
   )
@@ -193,6 +208,7 @@ export async function deleteFileWithRefCount(
     .first<{
       id: string;
       driver: DriverId;
+      storage_id: string | null;
       storage_key: string | null;
       content_ref_id: string | null;
     }>();
@@ -204,88 +220,71 @@ export async function deleteFileWithRefCount(
   const ownerId = resolveContentOwnerId(existing);
   const now = Date.now();
 
-  // Mark this file row deleted first so concurrent readers/deletes see the updated refcount
   await env.DB.batch([
+    env.DB.prepare('UPDATE files SET status = ?, deleted_at = ?, updated_at = ? WHERE id = ?').bind(
+      'deleted',
+      now,
+      now,
+      fileId
+    ),
+    env.DB.prepare('UPDATE shares SET revoked_at = ? WHERE file_id = ? AND revoked_at IS NULL').bind(
+      now,
+      fileId
+    ),
     env.DB.prepare('DELETE FROM upload_sessions WHERE file_id = ?').bind(fileId),
-    env.DB.prepare(
-      'UPDATE shares SET revoked_at = ? WHERE file_id = ? AND revoked_at IS NULL'
-    ).bind(now, fileId),
-    env.DB.prepare(
-      `UPDATE files SET status = 'deleted', deleted_at = ?, updated_at = ? WHERE id = ?`
-    ).bind(now, now, fileId),
   ]);
 
-  const remaining = await countActiveContentReferences(env.DB, ownerId, fileId);
-  let blobDeleted = false;
-
-  if (remaining === 0) {
-    const chunks = await env.DB.prepare(
-      'SELECT remote_id, remote_meta FROM file_chunks WHERE file_id = ?'
-    )
-      .bind(ownerId)
-      .all<{ remote_id: string; remote_meta: string | null }>();
-
-    try {
-      const driver = getDriverById(env, existing.driver);
-      await driver.deleteObject({
-        storageKey: existing.storage_key || `files/${ownerId}`,
-        chunks: (chunks.results ?? []).map((ch) => ({
-          remoteId: ch.remote_id,
-          remoteMeta: ch.remote_meta ?? undefined,
-        })),
-      });
-      blobDeleted = true;
-    } catch (err) {
-      console.error('Remote delete failed:', err);
-    }
-
-    await env.DB.prepare('DELETE FROM file_chunks WHERE file_id = ?').bind(ownerId).run();
+  const remainingRefs = await countActiveContentReferences(env.DB, ownerId, fileId);
+  if (remainingRefs > 0) {
+    return { found: true, blobDeleted: false, driver: existing.driver };
   }
 
-  return {
-    found: true,
-    blobDeleted,
-    driver: existing.driver,
-  };
+  const chunks = await env.DB.prepare(
+    'SELECT remote_id, remote_meta FROM file_chunks WHERE file_id = ? ORDER BY chunk_index ASC'
+  )
+    .bind(ownerId)
+    .all<{ remote_id: string; remote_meta: string | null }>();
+
+  try {
+    const driver = await getDriverForFile(env, existing);
+    await driver.deleteObject({
+      storageKey: existing.storage_key || `files/${ownerId}`,
+      chunks: (chunks.results ?? []).map((ch) => ({
+        remoteId: ch.remote_id,
+        remoteMeta: ch.remote_meta ?? undefined,
+      })),
+    });
+  } catch (err) {
+    console.error(`Failed to delete remote object for file ${fileId} (owner ${ownerId}):`, err);
+  }
+
+  await env.DB.prepare('DELETE FROM file_chunks WHERE file_id = ?').bind(ownerId).run();
+  return { found: true, blobDeleted: true, driver: existing.driver };
 }
 
 export async function getDedupStats(db: D1Database, enabled: boolean): Promise<DedupStats> {
-  const [logicalRow, physicalRow] = await Promise.all([
-    db
-      .prepare(
-        `SELECT
-           COUNT(*) AS total_files,
-           COALESCE(SUM(size), 0) AS logical_bytes,
-           COUNT(DISTINCT COALESCE(content_ref_id, id)) AS unique_contents
-         FROM files
-         WHERE status = 'ready' AND deleted_at IS NULL`
-      )
-      .first<{ total_files: number; logical_bytes: number; unique_contents: number }>(),
-    db
-      .prepare(
-        `SELECT COALESCE(SUM(group_size), 0) AS physical_bytes
-         FROM (
-           SELECT MAX(size) AS group_size
-           FROM files
-           WHERE status = 'ready' AND deleted_at IS NULL
-           GROUP BY COALESCE(content_ref_id, id)
-         )`
-      )
-      .first<{ physical_bytes: number }>(),
-  ]);
+  const row = await db
+    .prepare(
+      `SELECT
+         COALESCE(SUM(size), 0) AS logical_bytes,
+         COALESCE(SUM(CASE WHEN content_ref_id IS NULL THEN size ELSE 0 END), 0) AS physical_bytes,
+         COALESCE(SUM(CASE WHEN content_ref_id IS NOT NULL THEN 1 ELSE 0 END), 0) AS dedup_count
+       FROM files
+       WHERE deleted_at IS NULL AND status = 'ready'`
+    )
+    .first<{
+      logical_bytes: number;
+      physical_bytes: number;
+      dedup_count: number;
+    }>();
 
-  const totalFiles = Number(logicalRow?.total_files ?? 0);
-  const logicalBytes = Number(logicalRow?.logical_bytes ?? 0);
-  const uniqueContents = Number(logicalRow?.unique_contents ?? 0);
-  const physicalBytes = Number(physicalRow?.physical_bytes ?? 0);
-  const savedBytes = Math.max(0, logicalBytes - physicalBytes);
-  const dedupFileCount = Math.max(0, totalFiles - uniqueContents);
-
+  const logicalBytes = Number(row?.logical_bytes ?? 0);
+  const physicalBytes = Number(row?.physical_bytes ?? 0);
   return {
     enabled,
     logicalBytes,
     physicalBytes,
-    savedBytes,
-    dedupFileCount,
+    savedBytes: Math.max(0, logicalBytes - physicalBytes),
+    dedupFileCount: Number(row?.dedup_count ?? 0),
   };
 }

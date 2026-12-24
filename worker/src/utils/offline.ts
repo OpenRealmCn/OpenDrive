@@ -6,7 +6,8 @@ import {
   type OfflineJobStatus,
   type UploadDriverChoice,
 } from '@shared/types';
-import { getDriverById, selectUploadDriver, StorageQuotaError } from '../drivers/router';
+import { getDriverForFile, selectUploadDriverV2, StorageQuotaError } from '../drivers/router';
+import { resolveUniqueFileName } from './filename';
 import { isTruthyEnv, type Env } from '../env';
 import { getSetting, recordQuotaDelta, setSetting } from './quota';
 import { redactSensitiveError, sanitizeFilename } from './range';
@@ -341,7 +342,8 @@ export async function abortOfflineJobResources(env: Env, job: OfflineJobRow): Pr
     )
       .bind(job.file_id)
       .all<{ remote_id: string; remote_meta: string | null }>();
-    const driver = getDriverById(env, job.resolved_driver);
+    const fileRow = job.file_id ? await env.DB.prepare('SELECT storage_id FROM files WHERE id = ?').bind(job.file_id).first<{ storage_id: string | null }>() : null;
+    const driver = await getDriverForFile(env, { driver: job.resolved_driver, storage_id: fileRow?.storage_id });
     await driver.abortUpload({
       storageKey,
       remoteUploadId: job.remote_upload_id ?? undefined,
@@ -442,7 +444,7 @@ export async function stepOfflineJob(
 
       let driver;
       try {
-        driver = await selectUploadDriver(env, job.driver_choice, probe.totalBytes ?? 0);
+        driver = await selectUploadDriverV2(env, { requested: job.driver_choice, totalSize: probe.totalBytes ?? 0, mime: probe.mime, fileName: job.file_name || probe.fileName, folderId: job.folder_id });
       } catch (err) {
         if (err instanceof StorageQuotaError) {
           const failed = await failJob(env, job, err.message);
@@ -452,41 +454,51 @@ export async function stepOfflineJob(
       }
 
       const fileId = crypto.randomUUID();
-      const storageKey = driver.id === 'telegram' ? (env.TG_CHANNEL_ID?.trim() || `files/${fileId}`) : `files/${fileId}`;
-      const finalFileName = job.file_name?.trim()
+      const rawFinalName = job.file_name?.trim()
         ? sanitizeFilename(job.file_name.trim())
         : probe.fileName;
-      const chunkSize = driver.id === 'telegram' ? TG_CHUNK_SIZE : R2_OFFLINE_CHUNK_SIZE;
+      const finalFileName = await resolveUniqueFileName(env.DB, job.folder_id, rawFinalName);
+      const isR2Like = driver.type === 'r2' || driver.type === 'local';
+      let storageKey = `files/${fileId}`;
+      let remoteUploadId: string | null = null;
+      const chunkSize = isR2Like ? R2_OFFLINE_CHUNK_SIZE : (driver.capabilities.defaultChunkSize || TG_CHUNK_SIZE);
       const expectedChunks =
         probe.totalBytes !== null && probe.totalBytes > 0
           ? Math.max(1, Math.ceil(probe.totalBytes / chunkSize))
           : 1;
 
-      let remoteUploadId: string | null = null;
-      if (
-        driver.id === 'r2' &&
-        probe.acceptRanges &&
-        probe.totalBytes !== null &&
-        probe.totalBytes > chunkSize
-      ) {
-        const mp = await env.R2_BUCKET.createMultipartUpload(storageKey, {
-          httpMetadata: { contentType: probe.mime },
+      if (isR2Like) {
+        if (probe.acceptRanges && probe.totalBytes !== null && probe.totalBytes > chunkSize) {
+          const mp = await env.R2_BUCKET.createMultipartUpload(storageKey, {
+            httpMetadata: { contentType: probe.mime },
+          });
+          remoteUploadId = mp.uploadId;
+        }
+      } else {
+        const initMeta = await driver.initUpload({
+          fileId,
+          fileName: finalFileName,
+          totalSize: probe.totalBytes ?? 0,
+          mime: probe.mime,
+          chunkSize,
         });
-        remoteUploadId = mp.uploadId;
+        storageKey = initMeta.storageKey;
+        remoteUploadId = initMeta.remoteUploadId ?? null;
       }
 
       const ts = Date.now();
       await env.DB.batch([
         env.DB.prepare(
-          `INSERT INTO files (id, folder_id, name, size, mime, sha256, driver, storage_key, chunk_size, chunk_count, status, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 'uploading', ?, ?)`
+          `INSERT INTO files (id, folder_id, name, size, mime, sha256, driver, storage_id, storage_key, chunk_size, chunk_count, status, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 'uploading', ?, ?)`
         ).bind(
           fileId,
           job.folder_id,
           finalFileName,
           probe.totalBytes ?? 0,
           probe.mime,
-          driver.id,
+          driver.type,
+          driver.instanceId,
           storageKey,
           chunkSize,
           expectedChunks,
@@ -532,7 +544,8 @@ export async function stepOfflineJob(
     }
 
     const storageKey = job.storage_key || `files/${job.file_id}`;
-    const driver = getDriverById(env, job.resolved_driver);
+    const fileRow2 = job.file_id ? await env.DB.prepare('SELECT storage_id FROM files WHERE id = ?').bind(job.file_id).first<{ storage_id: string | null }>() : null;
+    const driver = await getDriverForFile(env, { driver: job.resolved_driver, storage_id: fileRow2?.storage_id });
 
     // Phase 2A: Non-Range source (single-step download)
     if (job.accept_ranges === 0) {
@@ -547,7 +560,7 @@ export async function stepOfflineJob(
       const fileSha256 = totalSize <= 50 * 1024 * 1024 ? await sha256Hex(bytes) : null;
       const ts = Date.now();
 
-      if (driver.id === 'r2') {
+      if (driver.type === 'r2' || driver.type === 'local') {
         await env.R2_BUCKET.put(storageKey, bytes, { httpMetadata: { contentType: job.mime } });
         await env.DB.batch([
           env.DB.prepare(
@@ -672,7 +685,7 @@ export async function stepOfflineJob(
       job.uploaded_parts || '[]'
     );
 
-    if (driver.id === 'r2') {
+    if (driver.type === 'r2' || driver.type === 'local') {
       if (job.remote_upload_id) {
         const mp = env.R2_BUCKET.resumeMultipartUpload(storageKey, job.remote_upload_id);
         const part = await mp.uploadPart(chunkIdx + 1, chunkBytes);

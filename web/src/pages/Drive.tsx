@@ -1,3 +1,4 @@
+import { isSwDownloadSupported, startSwAcceleratedDownload } from '../download/swDownloader';
 import type {
   FileItem,
   FileViewMode,
@@ -539,6 +540,22 @@ export function Drive({ onNavigate, onLoggedOut }: Props) {
     setDownloadingId(file.id);
     setDownloadNote(`正在获取 ${file.name} 下载链接...`);
     try {
+      if (isSwDownloadSupported() && file.size >= 8 * 1024 * 1024) {
+        try {
+          const plan = await api.files.downloadPlan(file.id);
+          const started = await startSwAcceleratedDownload(plan, (p) => {
+            if (p.done) {
+              setDownloadNote('');
+            } else {
+              const pct = p.totalBytes > 0 ? Math.round((p.bytesSent / p.totalBytes) * 100) : 0;
+              setDownloadNote(`${file.name}: 并发下载中 ${pct}%`);
+            }
+          });
+          if (started) return;
+        } catch {
+          // Fall back cleanly to standard downloader
+        }
+      }
       await downloadSegmentedWithFailover({
         getDownloadUrl: (epId) => api.files.downloadUrl(file.id, { endpointId: epId }),
         endpoints,

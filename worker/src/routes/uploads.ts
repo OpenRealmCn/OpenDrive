@@ -15,11 +15,13 @@ import {
   type UploadedPartRecord,
 } from '@shared/types';
 import { Hono } from 'hono';
+import { RateLimitedError } from '../drivers/errors';
 import {
-  getDriverById,
-  selectUploadDriver,
+  getDriverForFile,
+  selectUploadDriverV2,
   StorageQuotaError,
 } from '../drivers/router';
+import { resolveUniqueFileName } from '../utils/filename';
 import { deleteTelegramMessage, parseTelegramBotPool, resolveBotForMeta, TelegramRateLimitError } from '../drivers/telegram';
 import { isTruthyEnv, type Env } from '../env';
 import { requireAdmin } from '../middleware/auth';
@@ -28,7 +30,7 @@ import { getUploadConfig, recordQuotaDelta } from '../utils/quota';
 import { jsonError, jsonOk, sanitizeFilename } from '../utils/range';
 
 function isProxyChunkUpload(env: Env, driver: DriverId): boolean {
-  return driver === 'telegram' || (driver === 'r2' && isTruthyEnv(env.LOCAL_STORAGE));
+  return driver !== 'r2' || isTruthyEnv(env.LOCAL_STORAGE);
 }
 
 export const uploadRoutes = new Hono<{ Bindings: Env }>();
@@ -38,6 +40,7 @@ interface UploadSessionRow {
   id: string;
   file_id: string;
   driver: DriverId;
+  storage_id?: string | null;
   remote_upload_id: string | null;
   total_size: number;
   chunk_size: number;
@@ -112,6 +115,7 @@ uploadRoutes.post('/precheck', async (c) => {
     mime?: string;
     sha256?: string;
     driver?: UploadDriverChoice;
+    storageId?: string;
   } | null;
 
   const rawName = typeof body?.name === 'string' ? body.name.trim() : '';
@@ -153,7 +157,8 @@ uploadRoutes.post('/precheck', async (c) => {
       ? body.mime.trim().slice(0, 128)
       : 'application/octet-stream';
   const requestedDriver: UploadDriverChoice =
-    body?.driver === 'r2' || body?.driver === 'telegram' ? body.driver : 'auto';
+    typeof body?.driver === 'string' && body.driver.trim() ? body.driver.trim() : 'auto';
+  const storageId = typeof body?.storageId === 'string' && body.storageId.trim() ? body.storageId.trim() : undefined;
 
   const matchedFile = await tryInstantUpload(c.env, {
     folderId,
@@ -162,6 +167,7 @@ uploadRoutes.post('/precheck', async (c) => {
     mime,
     sha256,
     requestedDriver,
+    storageId,
   });
 
   await recordQuotaDelta(c.env.DB, { workerRequests: 1 }).catch(() => {});
@@ -188,6 +194,7 @@ uploadRoutes.post('/init', async (c) => {
     mime?: string;
     sha256?: string;
     driver?: UploadDriverChoice;
+    storageId?: string;
   } | null;
 
   const rawName = typeof body?.name === 'string' ? body.name.trim() : '';
@@ -222,7 +229,9 @@ uploadRoutes.post('/init', async (c) => {
   }
 
   const requestedDriver: UploadDriverChoice =
-    body?.driver === 'r2' || body?.driver === 'telegram' ? body.driver : 'auto';
+    typeof body?.driver === 'string' && body.driver.trim() ? body.driver.trim() : 'auto';
+  const requestedStorageId =
+    typeof body?.storageId === 'string' && body.storageId.trim() ? body.storageId.trim() : undefined;
 
   if (sha256) {
     const uploadConfig = await getUploadConfig(c.env.DB);
@@ -234,6 +243,7 @@ uploadRoutes.post('/init', async (c) => {
         mime,
         sha256,
         requestedDriver,
+        storageId: requestedStorageId,
       });
       if (matchedFile) {
         await recordQuotaDelta(c.env.DB, { workerRequests: 1 }).catch(() => {});
@@ -242,6 +252,7 @@ uploadRoutes.post('/init', async (c) => {
           sessionId: '',
           fileId: matchedFile.id,
           driver: matchedFile.driver,
+          storageId: matchedFile.storageId ?? undefined,
           mode: 'direct-single',
           chunkSize: matchedFile.chunkSize,
           chunkCount: matchedFile.chunkCount,
@@ -255,8 +266,17 @@ uploadRoutes.post('/init', async (c) => {
   }
 
   let driver;
+  const cfCountry = (c.req.raw as Request & { cf?: { country?: string } }).cf?.country ?? null;
   try {
-    driver = await selectUploadDriver(c.env, requestedDriver, size);
+    driver = await selectUploadDriverV2(c.env, {
+      requested: requestedDriver,
+      storageId: requestedStorageId,
+      totalSize: size,
+      mime,
+      fileName: name,
+      folderId,
+      country: cfCountry,
+    });
   } catch (err) {
     if (err instanceof StorageQuotaError) {
       return jsonError(c, err.code, err.message, err.status);
@@ -273,7 +293,7 @@ uploadRoutes.post('/init', async (c) => {
   let chunkSize: number;
   let chunkCount: number;
 
-  if (driver.id === 'r2' && !isTruthyEnv(c.env.LOCAL_STORAGE)) {
+  if (driver.type === 'r2' && !isTruthyEnv(c.env.LOCAL_STORAGE)) {
     if (size <= R2_SINGLE_UPLOAD_MAX) {
       mode = 'direct-single';
       chunkSize = 0;
@@ -285,13 +305,14 @@ uploadRoutes.post('/init', async (c) => {
     }
   } else {
     mode = 'proxy-chunk';
-    chunkSize = TG_CHUNK_SIZE;
+    chunkSize = driver.capabilities.defaultChunkSize || TG_CHUNK_SIZE;
     chunkCount = size === 0 ? 0 : Math.ceil(size / chunkSize);
   }
 
+  const uniqueName = await resolveUniqueFileName(c.env.DB, folderId, name);
   const initRes = await driver.initUpload({
     fileId,
-    fileName: name,
+    fileName: uniqueName,
     totalSize: size,
     mime,
     chunkSize: chunkSize || size,
@@ -299,16 +320,17 @@ uploadRoutes.post('/init', async (c) => {
 
   await c.env.DB.batch([
     c.env.DB.prepare(
-      `INSERT INTO files (id, folder_id, name, size, mime, sha256, driver, storage_key, chunk_size, chunk_count, status, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'uploading', ?, ?)`
+      `INSERT INTO files (id, folder_id, name, size, mime, sha256, driver, storage_id, storage_key, chunk_size, chunk_count, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'uploading', ?, ?)`
     ).bind(
       fileId,
       folderId,
-      name,
+      uniqueName,
       size,
       mime,
       sha256,
-      driver.id,
+      driver.type,
+      driver.instanceId,
       initRes.storageKey,
       chunkSize,
       chunkCount,
@@ -316,12 +338,13 @@ uploadRoutes.post('/init', async (c) => {
       now
     ),
     c.env.DB.prepare(
-      `INSERT INTO upload_sessions (id, file_id, driver, remote_upload_id, total_size, chunk_size, chunk_count, uploaded_parts, expires_at, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, '[]', ?, ?)`
+      `INSERT INTO upload_sessions (id, file_id, driver, storage_id, remote_upload_id, total_size, chunk_size, chunk_count, uploaded_parts, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?)`
     ).bind(
       sessionId,
       fileId,
-      driver.id,
+      driver.type,
+      driver.instanceId,
       initRes.remoteUploadId ?? null,
       size,
       chunkSize,
@@ -339,10 +362,12 @@ uploadRoutes.post('/init', async (c) => {
   const resp: UploadInitResponse = {
     sessionId,
     fileId,
-    driver: driver.id,
+    driver: driver.type,
+    storageId: driver.instanceId,
     mode,
     chunkSize,
     chunkCount,
+    requiresChunkSha256: driver.capabilities.requiresClientSha256,
     directUploadUrl: initRes.directUploadUrl,
     expiresAt,
   };
@@ -352,7 +377,7 @@ uploadRoutes.post('/init', async (c) => {
 uploadRoutes.get('/:sessionId', async (c) => {
   const sessionId = c.req.param('sessionId');
   const session = await c.env.DB.prepare(
-    `SELECT id, file_id, driver, remote_upload_id, total_size, chunk_size, chunk_count, uploaded_parts, expires_at, created_at
+    `SELECT id, file_id, driver, storage_id, remote_upload_id, total_size, chunk_size, chunk_count, uploaded_parts, expires_at, created_at
      FROM upload_sessions WHERE id = ?`
   )
     .bind(sessionId)
@@ -390,6 +415,7 @@ uploadRoutes.get('/:sessionId', async (c) => {
     sessionId: session.id,
     fileId: session.file_id,
     driver: session.driver,
+    storageId: session.storage_id ?? undefined,
     mode,
     totalSize: session.total_size,
     chunkSize: session.chunk_size,
@@ -403,7 +429,7 @@ uploadRoutes.get('/:sessionId', async (c) => {
 uploadRoutes.post('/:sessionId/sign-parts', async (c) => {
   const sessionId = c.req.param('sessionId');
   const session = await c.env.DB.prepare(
-    `SELECT id, file_id, driver, remote_upload_id, total_size, chunk_size, chunk_count, uploaded_parts, expires_at, created_at
+    `SELECT id, file_id, driver, storage_id, remote_upload_id, total_size, chunk_size, chunk_count, uploaded_parts, expires_at, created_at
      FROM upload_sessions WHERE id = ?`
   )
     .bind(sessionId)
@@ -439,7 +465,7 @@ uploadRoutes.post('/:sessionId/sign-parts', async (c) => {
     .bind(session.file_id)
     .first<{ storage_key: string | null }>();
 
-  const driver = getDriverById(c.env, 'r2');
+  const driver = await getDriverForFile(c.env, { driver: session.driver, storage_id: session.storage_id });
   const urls = await driver.signUploadParts!({
     storageKey: file?.storage_key || `files/${session.file_id}`,
     remoteUploadId: session.remote_upload_id,
@@ -463,7 +489,7 @@ uploadRoutes.put('/:sessionId/chunks/:idx', async (c) => {
   }
 
   const session = await c.env.DB.prepare(
-    `SELECT id, file_id, driver, remote_upload_id, total_size, chunk_size, chunk_count, uploaded_parts, expires_at, created_at
+    `SELECT id, file_id, driver, storage_id, remote_upload_id, total_size, chunk_size, chunk_count, uploaded_parts, expires_at, created_at
      FROM upload_sessions WHERE id = ?`
   )
     .bind(sessionId)
@@ -482,15 +508,17 @@ uploadRoutes.put('/:sessionId/chunks/:idx', async (c) => {
     return jsonError(c, 'INVALID_INPUT', `分片索引 ${idx} 超出总片数 ${session.chunk_count}`, 400);
   }
 
-  // Strictly validate Content-Length <= TG_CHUNK_SIZE before reading body to protect 128MB Worker memory
+  const driver = await getDriverForFile(c.env, { driver: session.driver, storage_id: session.storage_id });
+  const maxAllowedChunk = Math.min(driver.capabilities.maxChunkSize || TG_CHUNK_SIZE, 90 * 1024 * 1024);
+
   const contentLengthHeader = c.req.header('Content-Length');
   if (contentLengthHeader) {
     const cl = Number(contentLengthHeader);
-    if (!Number.isFinite(cl) || cl <= 0 || cl > TG_CHUNK_SIZE) {
+    if (!Number.isFinite(cl) || cl <= 0 || cl > maxAllowedChunk) {
       return jsonError(
         c,
         'CHUNK_TOO_LARGE',
-        `单片大小不得超过 19 MiB (${TG_CHUNK_SIZE} 字节)`,
+        `单片大小不得超过 ${Math.round(maxAllowedChunk / (1024 * 1024))} MiB (${maxAllowedChunk} 字节)`,
         413
       );
     }
@@ -498,23 +526,23 @@ uploadRoutes.put('/:sessionId/chunks/:idx', async (c) => {
 
   let bodyBuf: ArrayBuffer;
   try {
-    bodyBuf = await readBoundedArrayBuffer(c.req.raw.body, TG_CHUNK_SIZE);
+    bodyBuf = await readBoundedArrayBuffer(c.req.raw.body, maxAllowedChunk);
   } catch (err) {
     if (err instanceof ChunkTooLargeError) {
       return jsonError(
         c,
         'CHUNK_TOO_LARGE',
-        `单片大小不得超过 19 MiB (${TG_CHUNK_SIZE} 字节)`,
+        `单片大小不得超过 ${Math.round(maxAllowedChunk / (1024 * 1024))} MiB (${maxAllowedChunk} 字节)`,
         413
       );
     }
     throw err;
   }
-  if (bodyBuf.byteLength <= 0 || bodyBuf.byteLength > TG_CHUNK_SIZE) {
+  if (bodyBuf.byteLength <= 0 || bodyBuf.byteLength > maxAllowedChunk) {
     return jsonError(
       c,
       'CHUNK_TOO_LARGE',
-      `单片大小无效或超过 19 MiB (${TG_CHUNK_SIZE} 字节)`,
+      `单片大小无效或超过 ${Math.round(maxAllowedChunk / (1024 * 1024))} MiB (${maxAllowedChunk} 字节)`,
       413
     );
   }
@@ -540,7 +568,6 @@ uploadRoutes.put('/:sessionId/chunks/:idx', async (c) => {
     .bind(session.file_id, idx)
     .first<{ remote_meta: string | null }>();
 
-  const driver = getDriverById(c.env, session.driver);
   let uploaded: { remoteId: string; remoteMeta?: Record<string, unknown> };
   try {
     uploaded = await driver.uploadChunk!({
@@ -548,18 +575,20 @@ uploadRoutes.put('/:sessionId/chunks/:idx', async (c) => {
       storageKey:
         file?.storage_key ||
         (session.driver === 'telegram' ? c.env.TG_CHANNEL_ID : `files/${session.file_id}`),
+      remoteUploadId: session.remote_upload_id ?? undefined,
       chunkIndex: idx,
       body: bodyBuf,
       size: bodyBuf.byteLength,
+      sha256: actualSha ?? expectedSha ?? undefined,
     });
   } catch (err) {
-    if (err instanceof TelegramRateLimitError) {
-      // Never sleep in Worker: pass through 429 + Retry-After to frontend
-      c.header('Retry-After', String(err.retryAfterSec));
+    if (err instanceof TelegramRateLimitError || err instanceof RateLimitedError) {
+      const waitSec = err.retryAfterSec ?? 5;
+      c.header('Retry-After', String(waitSec));
       return jsonError(
         c,
-        'TELEGRAM_RATE_LIMITED',
-        `Telegram 触发频控，请在 ${err.retryAfterSec} 秒后重试该分片`,
+        err instanceof TelegramRateLimitError ? 'TELEGRAM_RATE_LIMITED' : 'STORAGE_RATE_LIMITED',
+        `上游存储触发频控，请在 ${waitSec} 秒后重试该分片`,
         429
       );
     }
@@ -568,8 +597,8 @@ uploadRoutes.put('/:sessionId/chunks/:idx', async (c) => {
 
   const now = Date.now();
   await c.env.DB.prepare(
-    `INSERT OR REPLACE INTO file_chunks (file_id, chunk_index, size, sha256, remote_id, remote_meta, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`
+    `INSERT OR REPLACE INTO file_chunks (file_id, chunk_index, size, sha256, remote_id, remote_meta, storage_id, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
   )
     .bind(
       session.file_id,
@@ -578,6 +607,7 @@ uploadRoutes.put('/:sessionId/chunks/:idx', async (c) => {
       actualSha ?? expectedSha,
       uploaded.remoteId,
       uploaded.remoteMeta ? JSON.stringify(uploaded.remoteMeta) : null,
+      session.storage_id ?? driver.instanceId,
       now
     )
     .run();
@@ -617,7 +647,7 @@ uploadRoutes.put('/:sessionId/chunks/:idx', async (c) => {
 uploadRoutes.post('/:sessionId/complete', async (c) => {
   const sessionId = c.req.param('sessionId');
   const session = await c.env.DB.prepare(
-    `SELECT id, file_id, driver, remote_upload_id, total_size, chunk_size, chunk_count, uploaded_parts, expires_at, created_at
+    `SELECT id, file_id, driver, storage_id, remote_upload_id, total_size, chunk_size, chunk_count, uploaded_parts, expires_at, created_at
      FROM upload_sessions WHERE id = ?`
   )
     .bind(sessionId)
@@ -664,10 +694,10 @@ uploadRoutes.post('/:sessionId/complete', async (c) => {
 
   if (isProxyChunkUpload(c.env, session.driver)) {
     const chunks = await c.env.DB.prepare(
-      'SELECT chunk_index, size, sha256 FROM file_chunks WHERE file_id = ? ORDER BY chunk_index ASC'
+      'SELECT chunk_index, size, sha256, remote_id, remote_meta FROM file_chunks WHERE file_id = ? ORDER BY chunk_index ASC'
     )
       .bind(session.file_id)
-      .all<{ chunk_index: number; size: number; sha256: string | null }>();
+      .all<{ chunk_index: number; size: number; sha256: string | null; remote_id: string; remote_meta: string | null }>();
 
     const rows = chunks.results ?? [];
     if (rows.length !== session.chunk_count) {
@@ -699,10 +729,44 @@ uploadRoutes.post('/:sessionId/complete', async (c) => {
       }
       finalSha256 = rows[0].sha256;
     }
-    if (session.driver === 'r2') {
-      const driver = getDriverById(c.env, 'r2');
+    const completeDriver = await getDriverForFile(c.env, {
+      driver: session.driver,
+      storage_id: session.storage_id,
+    });
+    if (completeDriver.finalizeChunks && rows.length > 0) {
       try {
-        await driver.completeUpload({
+        const finalized = await completeDriver.finalizeChunks({
+          fileId: session.file_id,
+          storageKey: file.storage_key || `files/${session.file_id}`,
+          chunks: rows.map((r) => ({
+            chunkIndex: r.chunk_index,
+            size: r.size,
+            sha256: r.sha256,
+            remoteId: r.remote_id,
+            remoteMeta: r.remote_meta ?? undefined,
+          })),
+        });
+        if (finalized.length > 0) {
+          await c.env.DB.batch(
+            finalized.map((fc) =>
+              c.env.DB.prepare(
+                'UPDATE file_chunks SET remote_id = ?, remote_meta = ? WHERE file_id = ? AND chunk_index = ?'
+              ).bind(fc.remoteId, fc.remoteMeta ?? null, session.file_id, fc.chunkIndex)
+            )
+          );
+        }
+      } catch (err) {
+        if (err instanceof RateLimitedError) {
+          c.header('Retry-After', String(err.retryAfterSec ?? 10));
+          return jsonError(c, 'STORAGE_RATE_LIMITED', err.message, 429);
+        }
+        const msg = err instanceof Error ? err.message : '远端分片提交失败';
+        return jsonError(c, 'COMPLETE_FAILED', msg, 502);
+      }
+    }
+    if (session.driver === 'r2' || session.driver === 'local') {
+      try {
+        await completeDriver.completeUpload({
           fileId: session.file_id,
           storageKey: file.storage_key || `files/${session.file_id}`,
           parts: rows.map((r) => ({ partNumber: r.chunk_index })),
@@ -736,7 +800,7 @@ uploadRoutes.post('/:sessionId/complete', async (c) => {
         400
       );
     }
-    const driver = getDriverById(c.env, 'r2');
+    const driver = await getDriverForFile(c.env, { driver: session.driver, storage_id: session.storage_id });
     try {
       await driver.completeUpload({
         fileId: session.file_id,
@@ -798,13 +862,14 @@ uploadRoutes.post('/:sessionId/complete', async (c) => {
 uploadRoutes.delete('/:sessionId', async (c) => {
   const sessionId = c.req.param('sessionId');
   const session = await c.env.DB.prepare(
-    `SELECT id, file_id, driver, remote_upload_id FROM upload_sessions WHERE id = ?`
+    `SELECT id, file_id, driver, storage_id, remote_upload_id FROM upload_sessions WHERE id = ?`
   )
     .bind(sessionId)
     .first<{
       id: string;
       file_id: string;
       driver: DriverId;
+      storage_id: string | null;
       remote_upload_id: string | null;
     }>();
 
@@ -822,7 +887,7 @@ uploadRoutes.delete('/:sessionId', async (c) => {
     .all<{ remote_id: string; remote_meta: string | null }>();
 
   try {
-    const driver = getDriverById(c.env, session.driver);
+    const driver = await getDriverForFile(c.env, { driver: session.driver, storage_id: session.storage_id });
     await driver.abortUpload({
       storageKey: file?.storage_key || `files/${session.file_id}`,
       remoteUploadId: session.remote_upload_id ?? undefined,

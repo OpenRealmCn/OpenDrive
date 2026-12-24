@@ -1,4 +1,5 @@
 import type {
+  DriverId,
   FileItem,
   FolderItem,
   PublicShareBrowseResult,
@@ -27,6 +28,7 @@ function utcDateKey(d = new Date()): string {
   return d.toISOString().slice(0, 10);
 }
 import { jsonError, jsonOk } from '../utils/range';
+import { buildDownloadPlan } from '../utils/downloadPlan';
 import { issueDownloadUrlForFile } from './files';
 
 const SHARE_COOKIE_TTL_SEC = 3600; // 1 hour
@@ -868,7 +870,7 @@ publicShareRoutes.get('/:token/browse', async (c) => {
         size: number;
         mime: string;
         sha256: string | null;
-        driver: 'r2' | 'telegram' | 'b2';
+        driver: DriverId;
         chunk_size: number;
         chunk_count: number;
         status: 'ready';
@@ -943,7 +945,7 @@ publicShareRoutes.post('/:token/download-url', async (c) => {
     name: string;
     size: number;
     mime: string;
-    driver: 'r2' | 'telegram' | 'b2';
+    driver: DriverId;
     storage_key: string | null;
   };
 
@@ -963,7 +965,7 @@ publicShareRoutes.post('/:token/download-url', async (c) => {
         name: string;
         size: number;
         mime: string;
-        driver: 'r2' | 'telegram' | 'b2';
+        driver: DriverId;
         storage_key: string | null;
       }>();
     if (!f) {
@@ -1055,4 +1057,95 @@ publicShareRoutes.post('/:token/download-url', async (c) => {
       .catch(() => {});
     throw err;
   }
+});
+
+/**
+ * POST /api/s/:token/download-plan
+ * Returns a Service Worker concurrent download plan for a verified public share.
+ */
+publicShareRoutes.post('/:token/download-plan', async (c) => {
+  const token = c.req.param('token');
+  const row = await fetchActiveShare(c.env.DB, token);
+  if (!row) {
+    return jsonError(c, 'NOT_FOUND', '分享链接不存在或已撤销', 404);
+  }
+  if (row.enabled === 0) {
+    return jsonError(c, 'SHARE_DISABLED', '该分享已被禁用', 410);
+  }
+  if (row.expires_at !== null && row.expires_at <= Date.now()) {
+    return jsonError(c, 'SHARE_EXPIRED', '分享链接已过期', 410);
+  }
+  if (row.max_downloads !== null && row.download_count >= row.max_downloads) {
+    return jsonError(c, 'DOWNLOAD_LIMIT_REACHED', '该分享已达到最大下载次数', 410);
+  }
+
+  const verified = !row.password_hash || (await verifyShareCookie(c, token));
+  if (!verified) {
+    return jsonError(c, 'PASSWORD_REQUIRED', '请输入正确的提取码', 403);
+  }
+
+  const body = (await c.req.json().catch(() => null)) as {
+    fileId?: string;
+    concurrency?: number;
+  } | null;
+
+  let targetFileId = row.file_id;
+  if (row.target_type === 'folder') {
+    const requestedFileId = typeof body?.fileId === 'string' ? body.fileId.trim() : '';
+    if (!requestedFileId) {
+      return jsonError(c, 'FILE_ID_REQUIRED', '目录分享下载请指定 fileId', 400);
+    }
+    const f = await c.env.DB.prepare(
+      `SELECT id, folder_id FROM files WHERE id = ? AND status = 'ready' AND deleted_at IS NULL`
+    )
+      .bind(requestedFileId)
+      .first<{ id: string; folder_id: string | null }>();
+    if (!f) {
+      return jsonError(c, 'NOT_FOUND', '文件不存在', 404);
+    }
+    if (!f.folder_id || !row.folder_id || !(await isFolderWithinShareRoot(c.env.DB, row.folder_id, f.folder_id))) {
+      return jsonError(c, 'PATH_OUT_OF_SCOPE', '无权下载分享范围之外的文件', 403);
+    }
+    targetFileId = f.id;
+  }
+
+  const file = await c.env.DB.prepare(
+    `SELECT id, name, size, mime, sha256, driver, storage_id, storage_key, content_ref_id
+     FROM files WHERE id = ? AND status = 'ready' AND deleted_at IS NULL`
+  )
+    .bind(targetFileId)
+    .first<{
+      id: string;
+      name: string;
+      size: number;
+      mime: string;
+      sha256: string | null;
+      driver: DriverId;
+      storage_id: string | null;
+      storage_key: string | null;
+      content_ref_id: string | null;
+    }>();
+
+  if (!file) {
+    return jsonError(c, 'NOT_FOUND', '文件不存在', 404);
+  }
+
+  const reqUrl = new URL(c.req.url);
+  const baseOrigin = (c.env.DEFAULT_DL_ORIGIN || '').replace(/\/+$/, '') || reqUrl.origin;
+
+  const plan = await buildDownloadPlan(c.env, file, {
+    baseOrigin,
+    shareToken: token,
+    concurrency: body?.concurrency,
+  });
+
+  await c.env.DB.prepare(
+    `UPDATE shares SET download_count = download_count + 1 WHERE token = ? AND revoked_at IS NULL`
+  )
+    .bind(token)
+    .run()
+    .catch(() => {});
+  await recordShareAccessStat(c, token, 'download').catch(() => {});
+
+  return jsonOk(c, plan);
 });

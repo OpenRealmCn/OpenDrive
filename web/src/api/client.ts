@@ -1,3 +1,4 @@
+import type { DownloadPlan, DriverId, DriverTypeMeta, StorageInstancePublic, StorageRouteMatch, StorageRouteRule } from '@shared/types';
 import type {
   AlertConfig,
   AdminSettingsPayload,
@@ -147,6 +148,11 @@ export const api = {
       apiFetch<FileItem>(`/api/files/${encodeURIComponent(id)}`, {
         method: 'PATCH',
         body: JSON.stringify(payload),
+      }),
+    downloadPlan: (id: string, concurrency?: number) =>
+      apiFetch<DownloadPlan>(`/api/files/${encodeURIComponent(id)}/download-plan`, {
+        method: 'POST',
+        body: JSON.stringify(concurrency ? { concurrency } : {}),
       }),
     delete: (id: string) =>
       apiFetch<{ deleted: boolean }>(`/api/files/${encodeURIComponent(id)}`, {
@@ -370,6 +376,67 @@ export const api = {
       apiFetch<{ sent: boolean; chatId?: string }>('/api/admin/alerts/test', {
         method: 'POST',
         body: JSON.stringify({ chatId }),
+      }),
+  },
+  storages: {
+    types: () => apiFetch<{ types: DriverTypeMeta[] }>('/api/admin/storages/types'),
+    list: () => apiFetch<{ instances: StorageInstancePublic[]; routes: StorageRouteRule[] }>('/api/admin/storages'),
+    create: (payload: {
+      id?: string;
+      type: DriverId;
+      name: string;
+      enabled?: boolean;
+      readOnly?: boolean;
+      priority?: number;
+      config?: Record<string, unknown>;
+      secrets?: Record<string, { mode: 'env' | 'enc' | 'keep'; envName?: string; value?: string }>;
+      capacityBytes?: number | null;
+      hardLimitBytes?: number | null;
+      maxFileBytes?: number | null;
+    }) =>
+      apiFetch<{ instance: StorageInstancePublic }>('/api/admin/storages', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    update: (
+      id: string,
+      payload: {
+        name?: string;
+        enabled?: boolean;
+        readOnly?: boolean;
+        priority?: number;
+        config?: Record<string, unknown>;
+        secrets?: Record<string, { mode: 'env' | 'enc' | 'keep'; envName?: string; value?: string }>;
+        capacityBytes?: number | null;
+        hardLimitBytes?: number | null;
+        maxFileBytes?: number | null;
+      }
+    ) =>
+      apiFetch<{ instance: StorageInstancePublic }>(`/api/admin/storages/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }),
+    remove: (id: string) =>
+      apiFetch<{ deleted: boolean; id: string }>(`/api/admin/storages/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      }),
+    test: (id: string) =>
+      apiFetch<{
+        health: { ok: boolean; latencyMs: number; message?: string; status: string };
+        instance: StorageInstancePublic | null;
+      }>(`/api/admin/storages/${encodeURIComponent(id)}/test`, { method: 'POST' }),
+    saveRoutes: (
+      routes: Array<{
+        id?: string;
+        name?: string;
+        enabled: boolean;
+        match: StorageRouteMatch;
+        targetInstanceIds: string[];
+      }>
+    ) =>
+      apiFetch<{ routes: StorageRouteRule[] }>('/api/admin/storages/routes', {
+        method: 'PUT',
+        body: JSON.stringify({ routes }),
       }),
   },
   admin: {

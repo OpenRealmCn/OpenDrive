@@ -357,7 +357,7 @@ export function AppShell({
               </Box>
             ) : (
               <Typography variant="subtitle1" sx={{ flex: 1 }}>
-                {activeNav === 'shares' ? '分享管理' : '系统设置与控制台'}
+                {activeNav === 'shares' ? '分享管理' : !isDesktop ? '系统控制台' : '系统设置与控制台'}
               </Typography>
             )}
 

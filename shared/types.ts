@@ -1,5 +1,14 @@
-export type DriverId = 'r2' | 'telegram' | 'b2';
-export type UploadDriverChoice = 'auto' | 'r2' | 'telegram';
+export type DriverId =
+  | 'r2'
+  | 'local'
+  | 'telegram'
+  | 's3'
+  | 'github'
+  | 'huggingface'
+  | 'modelscope'
+  | 'feishu_drive'
+  | 'b2';
+export type UploadDriverChoice = 'auto' | DriverId | (string & {});
 export type UploadMode = 'direct-single' | 'direct-multipart' | 'proxy-chunk';
 export type R2DownloadMode = 'presigned' | 'proxy';
 export type FileStatus = 'uploading' | 'ready' | 'deleted';
@@ -119,6 +128,8 @@ export interface FileItem {
   mime: string;
   sha256: string | null;
   driver: DriverId;
+  storageId?: string | null;
+  storageName?: string;
   chunkSize: number;
   chunkCount: number;
   status: FileStatus;
@@ -143,6 +154,7 @@ export interface UploadInitRequest {
   mime?: string;
   sha256?: string;
   driver?: UploadDriverChoice;
+  storageId?: string;
 }
 
 export interface UploadPrecheckRequest {
@@ -152,6 +164,7 @@ export interface UploadPrecheckRequest {
   mime?: string;
   sha256: string;
   driver?: UploadDriverChoice;
+  storageId?: string;
 }
 
 export interface UploadPrecheckResponse {
@@ -164,9 +177,11 @@ export interface UploadInitResponse {
   sessionId: string;
   fileId: string;
   driver: DriverId;
+  storageId?: string;
   mode: UploadMode;
   chunkSize: number;
   chunkCount: number;
+  requiresChunkSha256?: boolean;
   directUploadUrl?: string;
   expiresAt: number;
   instant?: boolean;
@@ -184,6 +199,7 @@ export interface UploadSessionStatus {
   sessionId: string;
   fileId: string;
   driver: DriverId;
+  storageId?: string;
   mode: UploadMode;
   totalSize: number;
   chunkSize: number;
@@ -443,3 +459,126 @@ export const DEFAULT_ALERT_CONFIG: AlertConfig = {
   notifyLoginFailure: true,
   notifyBackupFailure: true,
 };
+
+
+// ============================================================================
+// Pluggable Storage Drivers & Download Acceleration Types
+// ============================================================================
+
+export type StorageHealthStatus = 'unknown' | 'healthy' | 'degraded' | 'unhealthy' | 'full';
+
+export type DriverRiskVerdict = '主力推荐' | '可用但限量';
+
+export interface DriverFieldSpec {
+  key: string;
+  label: string;
+  type: 'text' | 'number' | 'boolean';
+  required?: boolean;
+  placeholder?: string;
+  helpText?: string;
+  defaultValue?: string | number | boolean;
+}
+
+export interface DriverSecretSpec {
+  field: string;
+  label: string;
+  defaultEnvName: string;
+  required: boolean;
+  helpText?: string;
+}
+
+export interface DriverTypeMeta {
+  type: DriverId;
+  label: string;
+  description: string;
+  riskVerdict: DriverRiskVerdict;
+  riskNote: string;
+  safeLimitHint: string;
+  chinaFriendly: boolean;
+  availableOn: { workers: boolean; selfhost: boolean };
+  configSchema: DriverFieldSpec[];
+  secretFields: DriverSecretSpec[];
+  capabilities: {
+    uploadMode: UploadMode;
+    defaultChunkSize: number;
+    maxChunkSize: number;
+    maxObjectSize: number | null;
+    chunked: boolean;
+    requiresClientSha256: boolean;
+    recommendedConcurrency: number;
+    browserDirectChunkRead: boolean;
+  };
+}
+
+export interface SecretRefStatus {
+  configured: boolean;
+  source: 'env' | 'enc' | 'binding' | 'missing';
+  envName?: string;
+}
+
+export interface StorageInstancePublic {
+  id: string;
+  type: DriverId;
+  name: string;
+  enabled: boolean;
+  readOnly: boolean;
+  priority: number;
+  config: Record<string, unknown>;
+  secretStatus: Record<string, SecretRefStatus>;
+  capacityBytes: number | null;
+  hardLimitBytes: number | null;
+  maxFileBytes: number | null;
+  usedBytes: number;
+  fileCount: number;
+  healthStatus: StorageHealthStatus;
+  healthMessage: string | null;
+  healthCheckedAt: number | null;
+  isBuiltin: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface StorageRouteMatch {
+  minSize?: number | null;
+  maxSize?: number | null;
+  mimePrefix?: string[];
+  ext?: string[];
+  folderId?: string | null;
+  region?: 'cn' | 'overseas' | 'any';
+}
+
+export interface StorageRouteRule {
+  id: string;
+  position: number;
+  enabled: boolean;
+  name?: string;
+  match: StorageRouteMatch;
+  targetInstanceIds: string[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface DownloadPlanSegment {
+  index: number;
+  start: number;
+  end: number;
+  url: string;
+  fallbackUrl?: string;
+  direct: boolean;
+  sha256?: string | null;
+  expiresAt?: number;
+}
+
+export interface DownloadPlan {
+  planId: string;
+  fileId: string;
+  name: string;
+  size: number;
+  mime: string;
+  sha256: string | null;
+  driver: DriverId;
+  storageId: string | null;
+  segments: DownloadPlanSegment[];
+  concurrency: number;
+  expiresAt: number;
+}

@@ -25,7 +25,14 @@ export interface Env {
   TG_NOTIFY_CHAT_ID?: string;
   TG_API_BASE?: string;
 
-  // Secrets (injected via `wrangler secret put`)
+  // Optional test-only API base URL overrides for mock servers
+  GITHUB_API_BASE?: string;
+  GITHUB_UPLOADS_BASE?: string;
+  HF_API_BASE?: string;
+  MODELSCOPE_API_BASE?: string;
+  FEISHU_API_BASE?: string;
+
+  // Secrets (injected via `wrangler secret put` or selfhost .env)
   ADMIN_PASSWORD_HASH: string;
   SESSION_SECRET: string;
   DOWNLOAD_SIGN_SECRET: string;
@@ -34,6 +41,16 @@ export interface Env {
   R2_SECRET_ACCESS_KEY?: string;
   TG_BOT_TOKEN?: string;
   TG_BOT_TOKENS?: string;
+
+  // Optional new storage driver secrets (referenced by env name in storage_instances)
+  GITHUB_DRIVE_TOKEN?: string;
+  HF_TOKEN?: string;
+  MODELSCOPE_TOKEN?: string;
+  FEISHU_APP_ID?: string;
+  FEISHU_APP_SECRET?: string;
+
+  // Allow dynamic env-var references for user-defined storage instances
+  [key: string]: unknown;
 }
 
 export function parseIntEnv(val: string | undefined, fallback: number): number {

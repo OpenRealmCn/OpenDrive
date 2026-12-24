@@ -3,11 +3,14 @@ import {
   DOWNLOAD_SIGN_TTL_SEC,
   TG_SINGLE_REQ_MAX_BYTES,
   type DownloadUrlResponse,
+  type DriverId,
   type FileItem,
 } from '@shared/types';
 import { Hono } from 'hono';
 import { signDownloadParams } from '../crypto/hmac';
-import { getDriverById } from '../drivers/router';
+import { getDriverForFile } from '../drivers/router';
+import { buildDownloadPlan } from '../utils/downloadPlan';
+import { resolveUniqueFileName } from '../utils/filename';
 import { deleteFileWithRefCount } from '../utils/dedup';
 import { isTruthyEnv, type Env } from '../env';
 import { requireAdmin } from '../middleware/auth';
@@ -36,7 +39,8 @@ interface FileDbRow {
   size: number;
   mime: string;
   sha256: string | null;
-  driver: 'r2' | 'telegram' | 'b2';
+  driver: DriverId;
+  storage_id?: string | null;
   storage_key: string | null;
   chunk_size: number;
   chunk_count: number;
@@ -48,7 +52,7 @@ interface FileDbRow {
 fileRoutes.patch('/:id', async (c) => {
   const id = c.req.param('id');
   const existing = await c.env.DB.prepare(
-    `SELECT id, folder_id, name, size, mime, sha256, driver, storage_key, chunk_size, chunk_count, status, created_at, updated_at
+    `SELECT id, folder_id, name, size, mime, sha256, driver, storage_id, storage_key, chunk_size, chunk_count, status, created_at, updated_at
      FROM files WHERE id = ? AND status = 'ready' AND deleted_at IS NULL`
   )
     .bind(id)
@@ -86,22 +90,27 @@ fileRoutes.patch('/:id', async (c) => {
     }
   }
 
+  const finalName =
+    nextName !== existing.name || nextFolderId !== existing.folder_id
+      ? await resolveUniqueFileName(c.env.DB, nextFolderId, nextName, id)
+      : nextName;
   const now = Date.now();
   await c.env.DB.prepare(
     'UPDATE files SET name = ?, folder_id = ?, updated_at = ? WHERE id = ?'
   )
-    .bind(nextName, nextFolderId, now, id)
+    .bind(finalName, nextFolderId, now, id)
     .run();
 
   await recordQuotaDelta(c.env.DB, { workerRequests: 1 }).catch(() => {});
   const updated: FileItem = {
     id: existing.id,
     folderId: nextFolderId,
-    name: nextName,
+    name: finalName,
     size: existing.size,
     mime: existing.mime,
     sha256: existing.sha256,
     driver: existing.driver,
+    storageId: existing.storage_id ?? null,
     chunkSize: existing.chunk_size,
     chunkCount: existing.chunk_count,
     status: existing.status,
@@ -134,7 +143,7 @@ export async function issueDownloadUrlForFile(
     name: string;
     size: number;
     mime: string;
-    driver: 'r2' | 'telegram' | 'b2';
+    driver: DriverId;
     storage_key: string | null;
   },
   opts: {
@@ -155,7 +164,7 @@ export async function issueDownloadUrlForFile(
   if (file.driver === 'r2' && !isTruthyEnv(env.LOCAL_STORAGE) && !highRisk) {
     const r2Mode = await getEffectiveR2DownloadMode(env);
     if (r2Mode === 'presigned') {
-      const driver = getDriverById(env, 'r2');
+      const driver = await getDriverForFile(env, file);
       if (driver.getPresignedDownloadUrl) {
         const url = await driver.getPresignedDownloadUrl({
           storageKey: file.storage_key || `files/${file.id}`,
@@ -233,9 +242,9 @@ export async function issueDownloadUrlForFile(
     size: file.size,
     name: file.name,
     mime: file.mime,
-    segmentedRecommended: file.driver === 'telegram' && file.size > TG_SINGLE_REQ_MAX_BYTES,
+    segmentedRecommended: file.driver !== 'r2' && file.driver !== 'local' && file.size > TG_SINGLE_REQ_MAX_BYTES,
     maxSingleRequestBytes:
-      file.driver === 'telegram' ? TG_SINGLE_REQ_MAX_BYTES : Number.MAX_SAFE_INTEGER,
+      file.driver !== 'r2' && file.driver !== 'local' ? TG_SINGLE_REQ_MAX_BYTES : Number.MAX_SAFE_INTEGER,
     endpointId: chosen?.id,
   };
 }
@@ -252,7 +261,7 @@ fileRoutes.post('/:id/download-url', async (c) => {
       name: string;
       size: number;
       mime: string;
-      driver: 'r2' | 'telegram' | 'b2';
+      driver: DriverId;
       storage_key: string | null;
     }>();
 
@@ -272,4 +281,46 @@ fileRoutes.post('/:id/download-url', async (c) => {
     fallbackOrigin,
   });
   return jsonOk(c, result);
+});
+
+/**
+ * POST /api/files/:id/download-plan
+ * Returns a concurrent chunk download plan for Service Worker streaming assembly.
+ * Never exposes backend tokens (Telegram/GitHub/HF/ModelScope/Feishu).
+ */
+fileRoutes.post('/:id/download-plan', async (c) => {
+  const id = c.req.param('id');
+  const file = await c.env.DB.prepare(
+    `SELECT id, name, size, mime, sha256, driver, storage_id, storage_key, content_ref_id
+     FROM files WHERE id = ? AND status = 'ready' AND deleted_at IS NULL`
+  )
+    .bind(id)
+    .first<{
+      id: string;
+      name: string;
+      size: number;
+      mime: string;
+      sha256: string | null;
+      driver: DriverId;
+      storage_id: string | null;
+      storage_key: string | null;
+      content_ref_id: string | null;
+    }>();
+
+  if (!file) {
+    return jsonError(c, 'NOT_FOUND', '文件不存在', 404);
+  }
+
+  const body = (await c.req.json().catch(() => null)) as { concurrency?: number } | null;
+  const reqUrl = new URL(c.req.url);
+  const baseOrigin =
+    (c.env.DEFAULT_DL_ORIGIN || '').replace(/\/+$/, '') || reqUrl.origin;
+
+  const plan = await buildDownloadPlan(c.env, file, {
+    baseOrigin,
+    concurrency: body?.concurrency,
+  });
+
+  await recordQuotaDelta(c.env.DB, { workerRequests: 1 }).catch(() => {});
+  return jsonOk(c, plan);
 });

@@ -223,7 +223,23 @@ export async function createSelfHostRuntime(opts?: {
     R2_SECRET_ACCESS_KEY: procEnv.R2_SECRET_ACCESS_KEY,
     TG_BOT_TOKEN: procEnv.TG_BOT_TOKEN,
     TG_BOT_TOKENS: procEnv.TG_BOT_TOKENS,
+    GITHUB_DRIVE_TOKEN: procEnv.GITHUB_DRIVE_TOKEN,
+    HF_TOKEN: procEnv.HF_TOKEN,
+    MODELSCOPE_TOKEN: procEnv.MODELSCOPE_TOKEN,
+    FEISHU_APP_ID: procEnv.FEISHU_APP_ID,
+    FEISHU_APP_SECRET: procEnv.FEISHU_APP_SECRET,
+    GITHUB_API_BASE: procEnv.GITHUB_API_BASE,
+    GITHUB_UPLOADS_BASE: procEnv.GITHUB_UPLOADS_BASE,
+    HF_API_BASE: procEnv.HF_API_BASE,
+    MODELSCOPE_API_BASE: procEnv.MODELSCOPE_API_BASE,
+    FEISHU_API_BASE: procEnv.FEISHU_API_BASE,
   };
+  // Forward any additional custom uppercase env vars for user-defined storage secret references
+  for (const [k, v] of Object.entries(procEnv)) {
+    if (typeof v === 'string' && /^[A-Z0-9_]{2,64}$/.test(k) && env[k] === undefined) {
+      env[k] = v;
+    }
+  }
 
   const staticDir = opts?.staticDir !== undefined ? opts.staticDir : resolveStaticDir();
   const executionCtx = {

@@ -1,0 +1,269 @@
+import type { DriverId, StorageRouteMatch } from '@shared/types';
+import { Hono } from 'hono';
+import { DRIVER_REGISTRY, listDriverTypeMetas } from '../drivers/registry';
+import { getDriverForInstanceId } from '../drivers/router';
+import {
+  deleteStorageInstance,
+  getStorageInstanceRow,
+  getStorageUsageMap,
+  listStorageInstanceRows,
+  listStorageRoutes,
+  replaceStorageRoutes,
+  saveStorageInstance,
+  toPublicStorageInstance,
+  updateInstanceHealth,
+  type SecretInputSpec,
+} from '../drivers/store';
+import type { Env } from '../env';
+import { isTruthyEnv } from '../env';
+import { requireAdmin } from '../middleware/auth';
+import { audit } from '../utils/audit';
+import { jsonError, jsonOk } from '../utils/range';
+
+export const storageAdminRoutes = new Hono<{ Bindings: Env }>();
+
+storageAdminRoutes.use('*', requireAdmin);
+
+/**
+ * GET /api/admin/storages/types
+ * Lists all registered driver types with risk verdicts, config schemas, and secret specs.
+ */
+storageAdminRoutes.get('/types', (c) => {
+  const isSelfhost = isTruthyEnv(c.env.SELFHOST_MODE) || isTruthyEnv(c.env.LOCAL_STORAGE);
+  return jsonOk(c, { types: listDriverTypeMetas(isSelfhost) });
+});
+
+/**
+ * GET /api/admin/storages
+ * Lists all storage instances with masked secret status, live usage, and health.
+ */
+storageAdminRoutes.get('/', async (c) => {
+  const [rows, usageMap, routes] = await Promise.all([
+    listStorageInstanceRows(c.env.DB),
+    getStorageUsageMap(c.env.DB),
+    listStorageRoutes(c.env.DB),
+  ]);
+  const instances = await Promise.all(
+    rows.map((r) => toPublicStorageInstance(c.env, r, usageMap))
+  );
+  return jsonOk(c, { instances, routes });
+});
+
+/**
+ * POST /api/admin/storages
+ * Creates a new storage driver instance.
+ */
+storageAdminRoutes.post('/', async (c) => {
+  const body = await c.req
+    .json<{
+      id?: string;
+      type: DriverId;
+      name: string;
+      enabled?: boolean;
+      readOnly?: boolean;
+      priority?: number;
+      config?: Record<string, unknown>;
+      secrets?: Record<string, SecretInputSpec>;
+      capacityBytes?: number | null;
+      hardLimitBytes?: number | null;
+      maxFileBytes?: number | null;
+    }>()
+    .catch(() => null);
+
+  if (!body || !body.type || !DRIVER_REGISTRY[body.type]) {
+    return jsonError(c, 'INVALID_DRIVER_TYPE', '不支持的存储驱动类型', 400);
+  }
+  const name = (body.name || '').trim();
+  if (!name || name.length > 80) {
+    return jsonError(c, 'INVALID_NAME', '实例名称不能为空且不超过 80 字', 400);
+  }
+  if (body.id && !/^[a-zA-Z0-9_-]{2,64}$/.test(body.id)) {
+    return jsonError(c, 'INVALID_ID', '实例 ID 仅支持字母、数字、下划线和连字符', 400);
+  }
+  if (body.id) {
+    const existing = await getStorageInstanceRow(c.env.DB, body.id);
+    if (existing) {
+      return jsonError(c, 'INSTANCE_EXISTS', '该存储实例 ID 已存在', 409);
+    }
+  }
+
+  const row = await saveStorageInstance(c.env, {
+    id: body.id,
+    type: body.type,
+    name,
+    enabled: body.enabled ?? true,
+    readOnly: body.readOnly ?? false,
+    priority: typeof body.priority === 'number' ? Math.floor(body.priority) : 100,
+    config: body.config ?? {},
+    secrets: body.secrets,
+    capacityBytes: body.capacityBytes ?? null,
+    hardLimitBytes: body.hardLimitBytes ?? null,
+    maxFileBytes: body.maxFileBytes ?? null,
+  });
+
+  await audit(c, 'storage.create', row.id, { type: row.type, name: row.name });
+  const usageMap = await getStorageUsageMap(c.env.DB);
+  return jsonOk(c, { instance: await toPublicStorageInstance(c.env, row, usageMap) }, 201);
+});
+
+/**
+ * PATCH /api/admin/storages/:id
+ * Updates an existing storage instance (never echoes secret values).
+ */
+storageAdminRoutes.patch('/:id', async (c) => {
+  const id = c.req.param('id');
+  const existing = await getStorageInstanceRow(c.env.DB, id);
+  if (!existing) {
+    return jsonError(c, 'NOT_FOUND', '存储实例不存在', 404);
+  }
+
+  const body = await c.req
+    .json<{
+      name?: string;
+      enabled?: boolean;
+      readOnly?: boolean;
+      priority?: number;
+      config?: Record<string, unknown>;
+      secrets?: Record<string, SecretInputSpec>;
+      capacityBytes?: number | null;
+      hardLimitBytes?: number | null;
+      maxFileBytes?: number | null;
+    }>()
+    .catch(() => null);
+
+  if (!body) {
+    return jsonError(c, 'INVALID_INPUT', '无效的请求参数', 400);
+  }
+
+  const name = body.name !== undefined ? body.name.trim() : existing.name;
+  if (!name || name.length > 80) {
+    return jsonError(c, 'INVALID_NAME', '实例名称不能为空且不超过 80 字', 400);
+  }
+
+  const row = await saveStorageInstance(c.env, {
+    id,
+    type: existing.type,
+    name,
+    enabled: body.enabled,
+    readOnly: body.readOnly,
+    priority: typeof body.priority === 'number' ? Math.floor(body.priority) : undefined,
+    config: body.config,
+    secrets: body.secrets,
+    capacityBytes: body.capacityBytes,
+    hardLimitBytes: body.hardLimitBytes,
+    maxFileBytes: body.maxFileBytes,
+  });
+
+  await audit(c, 'storage.update', row.id, {
+    type: row.type,
+    enabled: row.enabled === 1,
+    readOnly: row.read_only === 1,
+    priority: row.priority,
+  });
+
+  const usageMap = await getStorageUsageMap(c.env.DB);
+  return jsonOk(c, { instance: await toPublicStorageInstance(c.env, row, usageMap) });
+});
+
+/**
+ * DELETE /api/admin/storages/:id
+ * Deletes a non-builtin storage instance that has no active files.
+ */
+storageAdminRoutes.delete('/:id', async (c) => {
+  const id = c.req.param('id');
+  const res = await deleteStorageInstance(c.env.DB, id);
+  if (!res.deleted) {
+    return jsonError(c, 'CANNOT_DELETE', res.reason || '无法删除该存储实例', 409);
+  }
+  await audit(c, 'storage.delete', id);
+  return jsonOk(c, { deleted: true, id });
+});
+
+/**
+ * POST /api/admin/storages/:id/test
+ * Runs healthCheck() + reportQuota() on the instance and persists health status.
+ */
+storageAdminRoutes.post('/:id/test', async (c) => {
+  const id = c.req.param('id');
+  const existing = await getStorageInstanceRow(c.env.DB, id);
+  if (!existing) {
+    return jsonError(c, 'NOT_FOUND', '存储实例不存在', 404);
+  }
+
+  const driver = await getDriverForInstanceId(c.env, id);
+  const [health, quota, usageMap] = await Promise.all([
+    driver.healthCheck(),
+    driver.reportQuota ? driver.reportQuota().catch(() => null) : Promise.resolve(null),
+    getStorageUsageMap(c.env.DB),
+  ]);
+
+  const usage = usageMap.get(id);
+  const usedBytes = usage?.usedBytes ?? quota?.usedBytes ?? existing.used_bytes_cached ?? 0;
+  const fileCount = usage?.fileCount ?? existing.object_count_cached ?? 0;
+  const hardLimit = existing.hard_limit_bytes ?? existing.capacity_bytes;
+  const status = !health.ok
+    ? 'unhealthy'
+    : hardLimit !== null && usedBytes >= hardLimit
+      ? 'full'
+      : 'healthy';
+
+  await updateInstanceHealth(
+    c.env.DB,
+    id,
+    status,
+    health.message || (health.ok ? '连接正常' : '连接失败'),
+    usedBytes,
+    fileCount
+  );
+
+  await audit(c, 'storage.health_check', id, { ok: health.ok, status, latencyMs: health.latencyMs });
+
+  const refreshed = await getStorageInstanceRow(c.env.DB, id);
+  return jsonOk(c, {
+    health: { ...health, status },
+    quota,
+    instance: refreshed ? await toPublicStorageInstance(c.env, refreshed, usageMap) : null,
+  });
+});
+
+/**
+ * GET /api/admin/storages/routes
+ */
+storageAdminRoutes.get('/routes', async (c) => {
+  const routes = await listStorageRoutes(c.env.DB);
+  return jsonOk(c, { routes });
+});
+
+/**
+ * PUT /api/admin/storages/routes
+ */
+storageAdminRoutes.put('/routes', async (c) => {
+  const body = await c.req
+    .json<{
+      routes: Array<{
+        id?: string;
+        name?: string;
+        enabled: boolean;
+        match: StorageRouteMatch;
+        targetInstanceIds: string[];
+      }>;
+    }>()
+    .catch(() => null);
+
+  if (!body || !Array.isArray(body.routes)) {
+    return jsonError(c, 'INVALID_INPUT', 'routes 必须为数组', 400);
+  }
+  if (body.routes.length > 50) {
+    return jsonError(c, 'TOO_MANY_ROUTES', '路由规则最多支持 50 条', 400);
+  }
+
+  for (const r of body.routes) {
+    if (!Array.isArray(r.targetInstanceIds) || r.targetInstanceIds.length === 0) {
+      return jsonError(c, 'INVALID_ROUTE', '每条路由规则至少需要指定一个目标存储实例', 400);
+    }
+  }
+
+  const saved = await replaceStorageRoutes(c.env.DB, body.routes);
+  await audit(c, 'storage.routes_update', 'storage_routes', { count: saved.length });
+  return jsonOk(c, { routes: saved });
+});

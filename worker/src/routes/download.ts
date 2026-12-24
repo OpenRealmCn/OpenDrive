@@ -6,7 +6,9 @@ import {
 } from '@shared/types';
 import { Hono } from 'hono';
 import { verifyDownloadParams, type DownloadDisposition } from '../crypto/hmac';
-import { getDriverById } from '../drivers/router';
+import { getDriverForFile, getDriverForInstanceId } from '../drivers/router';
+import { resolveContentOwnerId } from '../utils/dedup';
+import { verifyChunkTicket } from '../utils/downloadPlan';
 import type { Env } from '../env';
 import { parseIntEnv } from '../env';
 import { getClientIp } from '../middleware/auth';
@@ -88,6 +90,168 @@ export function isCdnEndpointRequest(
   });
 }
 
+
+/**
+ * GET /d/chunk/:ticket/:index
+ * Serves a single segment/chunk for Service Worker concurrent download assembly.
+ * Supports intra-segment Range header for resume.
+ */
+downloadRoutes.get('/chunk/:ticket/:index', async (c) => {
+  const ticketRaw = c.req.param('ticket');
+  const idx = Number(c.req.param('index'));
+  if (!Number.isInteger(idx) || idx < 0) {
+    return jsonError(c, 'INVALID_CHUNK_INDEX', '无效的分片索引', 400);
+  }
+
+  const ticket = await verifyChunkTicket(c.env, ticketRaw);
+  if (!ticket) {
+    return jsonError(c, 'EXPIRED_TICKET', '分片下载凭证无效或已过期', 403);
+  }
+
+  const file = await c.env.DB.prepare(
+    `SELECT id, name, size, mime, driver, storage_id, storage_key, content_ref_id
+     FROM files WHERE id = ? AND status = 'ready' AND deleted_at IS NULL`
+  )
+    .bind(ticket.fid)
+    .first<{
+      id: string;
+      name: string;
+      size: number;
+      mime: string;
+      driver: DriverId;
+      storage_id: string | null;
+      storage_key: string | null;
+      content_ref_id: string | null;
+    }>();
+
+  if (!file) {
+    return jsonError(c, 'NOT_FOUND', '文件不存在', 404);
+  }
+
+  if (file.size === 0) {
+    return new Response(new Uint8Array(0), {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': '0',
+        'Accept-Ranges': 'bytes',
+        'Cache-Control': 'private, no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer',
+      },
+    });
+  }
+
+  const ownerId = resolveContentOwnerId(file);
+  const driver = await getDriverForInstanceId(c.env, ticket.sid);
+
+  let segStart = 0;
+  let segEnd = file.size - 1;
+  let chunks: Array<{ chunkIndex: number; size: number; remoteId: string; remoteMeta?: string }> = [];
+
+  if (driver.capabilities.chunked) {
+    const rows = await c.env.DB.prepare(
+      'SELECT chunk_index, size, remote_id, remote_meta FROM file_chunks WHERE file_id = ? ORDER BY chunk_index ASC'
+    )
+      .bind(ownerId)
+      .all<{ chunk_index: number; size: number; remote_id: string; remote_meta: string | null }>();
+    const allChunks = (rows.results ?? []).map((r) => ({
+      chunkIndex: r.chunk_index,
+      size: r.size,
+      remoteId: r.remote_id,
+      remoteMeta: r.remote_meta ?? undefined,
+    }));
+    let offset = 0;
+    let found = false;
+    for (const ch of allChunks) {
+      if (ch.chunkIndex === idx) {
+        segStart = offset;
+        segEnd = offset + ch.size - 1;
+        found = true;
+        break;
+      }
+      offset += ch.size;
+    }
+    if (!found) {
+      return jsonError(c, 'CHUNK_NOT_FOUND', '分片不存在', 404);
+    }
+    chunks = allChunks;
+  } else {
+    const qStart = Number(c.req.query('start'));
+    const qEnd = Number(c.req.query('end'));
+    if (Number.isInteger(qStart) && Number.isInteger(qEnd) && qStart >= 0 && qEnd >= qStart && qEnd < file.size) {
+      segStart = qStart;
+      segEnd = qEnd;
+    } else {
+      const segSize = 16 * 1024 * 1024;
+      segStart = idx * segSize;
+      segEnd = Math.min(file.size - 1, segStart + segSize - 1);
+      if (segStart >= file.size) {
+        return jsonError(c, 'CHUNK_NOT_FOUND', '分片范围越界', 404);
+      }
+    }
+  }
+
+  const segLen = segEnd - segStart + 1;
+  const intraRangeHeader = c.req.header('Range');
+  let reqStart = segStart;
+  let reqEnd = segEnd;
+  let isSubRange = false;
+
+  if (intraRangeHeader) {
+    const parsed = parseRangeHeader(intraRangeHeader, segLen);
+    if (parsed.kind === 'invalid') {
+      return new Response('Range Not Satisfiable', {
+        status: 416,
+        headers: { 'Content-Range': `bytes */${segLen}` },
+      });
+    }
+    if (parsed.kind === 'valid') {
+      reqStart = segStart + parsed.range.start;
+      reqEnd = segStart + parsed.range.end;
+      isSubRange = true;
+    }
+  }
+
+  const { stream, actualRange } = await driver.openDownloadStream({
+    file: {
+      id: ownerId,
+      size: file.size,
+      mime: file.mime,
+      storageKey: file.storage_key || `files/${ownerId}`,
+    },
+    chunks,
+    range: { start: reqStart, end: reqEnd },
+    maxChunks: 1,
+  });
+
+  const outLen = actualRange.end - actualRange.start + 1;
+  const headers = new Headers({
+    'Content-Type': 'application/octet-stream',
+    'Content-Length': String(outLen),
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'private, no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+  });
+
+  if (isSubRange) {
+    const localStart = actualRange.start - segStart;
+    const localEnd = actualRange.end - segStart;
+    headers.set('Content-Range', `bytes ${localStart}-${localEnd}/${segLen}`);
+  }
+
+  await recordQuotaDelta(c.env.DB, {
+    workerRequests: 1,
+    r2ClassB: driver.type === 'r2' ? 1 : 0,
+  }).catch(() => {});
+
+  return new Response(stream, {
+    status: isSubRange ? 206 : 200,
+    headers,
+  });
+});
+
 downloadRoutes.on(['GET', 'HEAD'], '/:fileId', downloadRateLimit, async (c) => {
   const fileId = c.req.param('fileId');
   const expStr = c.req.query('exp') || '';
@@ -116,7 +280,7 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', downloadRateLimit, async (c) => {
   }
 
   const file = await c.env.DB.prepare(
-    `SELECT id, folder_id, name, size, mime, driver, storage_key, content_ref_id
+    `SELECT id, folder_id, name, size, mime, driver, storage_id, storage_key, content_ref_id
      FROM files WHERE id = ? AND status = 'ready' AND deleted_at IS NULL`
   )
     .bind(fileId)
@@ -127,6 +291,7 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', downloadRateLimit, async (c) => {
       size: number;
       mime: string;
       driver: DriverId;
+      storage_id: string | null;
       storage_key: string | null;
       content_ref_id: string | null;
     }>();
@@ -267,7 +432,8 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', downloadRateLimit, async (c) => {
       remoteMeta?: string;
     }> = [];
 
-    if (file.driver === 'telegram') {
+    const driver = await getDriverForFile(c.env, file);
+    if (driver.capabilities.chunked) {
       const chunkOwnerId = file.content_ref_id || file.id;
       const rows = await c.env.DB.prepare(
         'SELECT chunk_index, size, remote_id, remote_meta FROM file_chunks WHERE file_id = ? ORDER BY chunk_index ASC'
@@ -286,8 +452,6 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', downloadRateLimit, async (c) => {
         remoteMeta: r.remote_meta ?? undefined,
       }));
     }
-
-    const driver = getDriverById(c.env, file.driver);
     const { stream, actualRange, etag } = await driver.openDownloadStream({
       file: {
         id: file.id,
@@ -312,7 +476,7 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', downloadRateLimit, async (c) => {
         'Content-Range',
         `bytes ${actualRange.start}-${actualRange.end}/${file.size}`
       );
-      if (file.driver === 'telegram' && file.size > TG_SINGLE_REQ_MAX_BYTES) {
+      if (driver.capabilities.chunked && file.size > TG_SINGLE_REQ_MAX_BYTES) {
         baseHeaders.set('X-OpenDrive-Windowed', '1');
       }
     }

@@ -55,3 +55,16 @@ describe('upload config fileConcurrency', () => {
     expect(sanitizeUploadConfig({ fileConcurrency: 3 }).fileConcurrency).toBe(3);
   });
 });
+
+describe('markdown relative image placeholder (review follow-up)', () => {
+  it('renders non-resolvable relative <img src="x"> as a placeholder without incrementing blockedCount', () => {
+    const html = '<p><img src="x" alt="diagram"><img src="./sub/pic.png"><img src="https://evil.example/t.gif" alt="t"></p>';
+    const res = blockRemoteMarkdownImages(html, 'https://drive.example.com');
+    expect(res.blockedCount).toBe(1);
+    expect(res.html).not.toContain('<img');
+    expect(res.html).toContain('od-relative-img-placeholder');
+    expect(res.html).toContain('diagram');
+    expect(res.html).toContain('./sub/pic.png');
+    expect(res.html).toContain('od-remote-img-blocked');
+  });
+});

@@ -388,3 +388,17 @@ OpenDrive/
 ## 📄 License
 
 本项目基于 [MIT License](./LICENSE) 开源。
+
+
+## 可插拔存储驱动与并发下载加速
+
+OpenDrive 支持多实例可插拔存储驱动（`/admin/storages` 或控制台「存储驱动」标签页）：
+
+- **主力推荐**：Cloudflare R2（10 GB 免费额度，软/硬上限防超额扣费）、本地磁盘（自部署模式）、Telegram 私有频道（19 MiB 分片 + 多 Bot 池并发上传，下载经 Worker 代理不暴露 Bot Token）。
+- **补充驱动（可用但限量）**：
+  - **Hugging Face 私有数据集**（HTTP Git LFS，免费私有空间 100 GB，单文件合并单次 commit）
+  - **ModelScope 魔搭私有数据集**（国内线路友好，单文件 ≤ 50 GB）
+  - **飞书云空间文件夹**（4 MiB 分片上传 + 5 QPS 限频 + 按月分子目录，可共享给飞书群）
+  - **GitHub Release 附件**（私有仓库，≤ 90 MiB/片，单 Release 满 900 片自动轮转）
+- **凭据安全**：优先引用环境变量 / Cloudflare Secret（`GITHUB_DRIVE_TOKEN`、`HF_TOKEN`、`MODELSCOPE_TOKEN`、`FEISHU_APP_ID` / `FEISHU_APP_SECRET`），也支持在控制台使用 AES-256-GCM 加密存入 D1（密钥由 `SESSION_SECRET` 派生，永不明文存储或回显）。
+- **Service Worker 并发下载加速**：大文件通过 `POST /api/files/:id/download-plan` 获取分片计划，由 `/opendrive-sw.js` 在浏览器端并发拉取并按序流式拼接下载（有界内存背压，支持 Range 续传与视频拖动，不支持 SW 时自动回退）。

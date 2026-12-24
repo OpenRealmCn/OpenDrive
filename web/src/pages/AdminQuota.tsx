@@ -72,13 +72,14 @@ import { AdminAuditPanel } from '../components/AdminAuditPanel';
 import { AdminOpsPanel } from '../components/AdminOpsPanel';
 import { AdminSecurityPanel } from '../components/AdminSecurityPanel';
 import { AdminSharesPanel } from '../components/AdminSharesPanel';
+import { AdminStoragesPanel } from '../components/AdminStoragesPanel';
 import { AppShell, type NavSection } from '../components/AppShell';
 import { WebDavSettingsCard } from '../components/WebDavSettingsCard';
 import { formatBytes } from '../download/downloader';
 import { THEME_PRESETS } from '../theme/cloudreveTheme';
 import { DEFAULT_SITE_CONFIG, useAppTheme } from '../theme/ThemeContext';
 
-export type AdminTabKey = 'overview' | 'appearance' | 'storage' | 'endpoints' | 'shares' | 'security' | 'audit' | 'ops';
+export type AdminTabKey = 'overview' | 'appearance' | 'drivers' | 'storage' | 'endpoints' | 'shares' | 'security' | 'audit' | 'ops';
 
 interface Props {
   initialTab?: AdminTabKey;
@@ -516,6 +517,12 @@ export function AdminQuota({ initialTab = 'overview', onNavigate, onLoggedOut }:
                   label="站点与外观"
                 />
                 <Tab
+                  value="drivers"
+                  icon={<StorageOutlinedIcon fontSize="small" />}
+                  iconPosition="start"
+                  label="存储驱动"
+                />
+                <Tab
                   value="storage"
                   icon={<StorageOutlinedIcon fontSize="small" />}
                   iconPosition="start"
@@ -556,6 +563,9 @@ export function AdminQuota({ initialTab = 'overview', onNavigate, onLoggedOut }:
 
             {/* Tab Panels */}
             <Box sx={{ flex: 1, minWidth: 0, width: '100%' }}>
+              {/* TAB: Pluggable Storage Drivers */}
+              {tab === 'drivers' && <AdminStoragesPanel onToast={(msg) => setSnack(msg)} />}
+
               {/* TAB 1: Overview & Quota */}
               {tab === 'overview' && status && (
                 <Stack spacing={2.5}>
