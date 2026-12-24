@@ -48,7 +48,7 @@ export function UploadQueue({
   if (tasks.length === 0) return null;
 
   const activeCount = tasks.filter(
-    (t) => t.status === 'uploading' || t.status === 'pending'
+    (t) => t.status === 'uploading' || t.status === 'hashing' || t.status === 'pending'
   ).length;
   const failedCount = tasks.filter((t) => t.status === 'error').length;
   const hasFinished = tasks.some(
@@ -155,6 +155,14 @@ export function UploadQueue({
                     <Typography variant="body2" noWrap sx={{ flex: 1, fontWeight: 600 }}>
                       {task.fileName}
                     </Typography>
+                    {task.instant && task.status === 'done' && (
+                      <Chip
+                        size="small"
+                        label="秒传"
+                        color="success"
+                        sx={{ height: 20, fontSize: '0.68rem', fontWeight: 600 }}
+                      />
+                    )}
                     <Chip
                       size="small"
                       label={String(task.driver).toUpperCase()}
@@ -167,7 +175,7 @@ export function UploadQueue({
                     {task.status === 'error' && (
                       <ErrorOutlineIcon color="error" sx={{ fontSize: 18 }} />
                     )}
-                    {(task.status === 'uploading' || task.status === 'pending') && onPause && (
+                    {(task.status === 'uploading' || task.status === 'hashing' || task.status === 'pending') && onPause && (
                       <Tooltip title="暂停上传（保留断点）">
                         <IconButton size="small" color="warning" onClick={() => onPause(task.localId)}>
                           <PauseCircleOutlineIcon sx={{ fontSize: 18 }} />
@@ -181,7 +189,7 @@ export function UploadQueue({
                         </IconButton>
                       </Tooltip>
                     )}
-                    {(task.status === 'uploading' || task.status === 'pending' || task.status === 'paused') && (
+                    {(task.status === 'uploading' || task.status === 'hashing' || task.status === 'pending' || task.status === 'paused') && (
                       <Tooltip title="取消并清理">
                         <IconButton size="small" color="error" onClick={() => onCancel(task.localId)}>
                           <CancelOutlinedIcon sx={{ fontSize: 18 }} />
@@ -220,7 +228,9 @@ export function UploadQueue({
                       {task.message || task.status}
                     </Typography>
                     <Typography variant="caption" color="text.secondary" sx={{ flexShrink: 0 }}>
-                      {formatBytes(task.uploadedBytes)} / {formatBytes(task.totalSize)} ({pct}%)
+                      {task.status === 'hashing'
+                        ? `校验 ${pct}%`
+                        : `${formatBytes(task.uploadedBytes)} / ${formatBytes(task.totalSize)} (${pct}%)`}
                     </Typography>
                   </Stack>
                 </Box>

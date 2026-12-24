@@ -46,6 +46,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, getProbedEndpoints, type ProbedEndpoint } from '../api/client';
 import { AppShell, type NavSection } from '../components/AppShell';
 import { FileList, type SortField, type SortOrder } from '../components/FileList';
+import { FilePreviewModal } from '../components/FilePreviewModal';
 import { ShareModal } from '../components/ShareModal';
 import { UploadQueue } from '../components/UploadQueue';
 import { downloadSegmentedWithFailover } from '../download/downloader';
@@ -98,6 +99,7 @@ export function Drive({ onNavigate, onLoggedOut }: Props) {
   const dragCounterRef = useRef(0);
 
   const [shareFile, setShareFile] = useState<FileItem | null>(null);
+  const [previewFile, setPreviewFile] = useState<FileItem | null>(null);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [downloadNote, setDownloadNote] = useState('');
   const [bannerDismissed, setBannerDismissed] = useState(false);
@@ -179,7 +181,7 @@ export function Drive({ onNavigate, onLoggedOut }: Props) {
 
   // Warn before closing/reloading page while uploads are active
   const hasActiveUploads = uploadTasks.some(
-    (t) => t.status === 'uploading' || t.status === 'pending'
+    (t) => t.status === 'uploading' || t.status === 'hashing' || t.status === 'pending'
   );
   useEffect(() => {
     if (!hasActiveUploads) return;
@@ -240,7 +242,7 @@ export function Drive({ onNavigate, onLoggedOut }: Props) {
                     ...t,
                     uploadedBytes: file.size,
                     status: 'done',
-                    message: '上传完成',
+                    message: t.instant ? '秒传成功' : '上传完成',
                     result: doneFile,
                   }
                 : t
@@ -751,6 +753,7 @@ export function Drive({ onNavigate, onLoggedOut }: Props) {
                 setRenameValue(folder.name);
               }}
               onDeleteFolder={(folder) => setDeleteTarget({ kind: 'folder', item: folder })}
+              onPreviewFile={(file) => setPreviewFile(file)}
               onDownloadFile={(file) => void handleDownloadFile(file)}
               onShareFile={(file) => setShareFile(file)}
               onRenameFile={(file) => {

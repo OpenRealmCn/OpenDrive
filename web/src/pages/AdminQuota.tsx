@@ -624,6 +624,19 @@ export function AdminQuota({ initialTab = 'overview', onNavigate, onLoggedOut }:
                             </Typography>
                             <Typography variant="h6">{status.telegramUploadsMonth}</Typography>
                           </Box>
+                          {status.dedupStats && (
+                            <Box>
+                              <Typography variant="caption" color="text.secondary">
+                                秒传去重节省空间
+                              </Typography>
+                              <Typography variant="h6" color="success.main">
+                                {formatBytes(status.dedupStats.savedBytes)}
+                                {status.dedupStats.dedupFileCount > 0
+                                  ? ` (${status.dedupStats.dedupFileCount} 份复用)`
+                                  : ''}
+                              </Typography>
+                            </Box>
+                          )}
                         </Stack>
                       </Stack>
                     </CardContent>
@@ -976,7 +989,21 @@ export function AdminQuota({ initialTab = 'overview', onNavigate, onLoggedOut }:
                           />
                         </Box>
 
-                        <Box sx={{ mt: 1.5 }}>
+                        <Stack spacing={0.5} sx={{ mt: 1.5 }}>
+                          <FormControlLabel
+                            control={
+                              <Switch
+                                checked={uploadForm.instantUploadEnabled !== false}
+                                onChange={(e) =>
+                                  setUploadForm((prev) => ({
+                                    ...prev,
+                                    instantUploadEnabled: e.target.checked,
+                                  }))
+                                }
+                              />
+                            }
+                            label="启用秒传（上传前比对 SHA-256，相同文件零流量复用存储）"
+                          />
                           <FormControlLabel
                             control={
                               <Switch
@@ -991,7 +1018,7 @@ export function AdminQuota({ initialTab = 'overview', onNavigate, onLoggedOut }:
                             }
                             label="触发 Telegram 429 频控时自动全局冷却并降级并发（每次 -1，最低 1 路）"
                           />
-                        </Box>
+                        </Stack>
                       </Box>
 
                       <Alert
