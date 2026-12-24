@@ -687,14 +687,33 @@ async function handlePut(c: Context<{ Bindings: Env }>, segments: string[]): Pro
         totalBytes = 0;
         sha256 = await sha256Hex(empty);
       } else {
+        const hashChunks: Uint8Array[] = [];
+        let canHash = true;
         const counter = new TransformStream<Uint8Array, Uint8Array>({
           transform(chunk, controller) {
             totalBytes += chunk.byteLength;
+            if (canHash) {
+              if (totalBytes <= R2_MULTIPART_CHUNK) {
+                hashChunks.push(chunk.slice());
+              } else {
+                canHash = false;
+                hashChunks.length = 0;
+              }
+            }
             controller.enqueue(chunk);
           },
         });
         const piped = c.req.raw.body.pipeThrough(counter);
         await c.env.R2_BUCKET.put(storageKey, piped, { httpMetadata: { contentType: mime } });
+        if (canHash) {
+          const merged = new Uint8Array(totalBytes);
+          let off = 0;
+          for (const ch of hashChunks) {
+            merged.set(ch, off);
+            off += ch.byteLength;
+          }
+          sha256 = await sha256Hex(merged);
+        }
       }
       await recordQuotaDelta(c.env.DB, { r2ClassA: 1 }).catch(() => {});
     } else if (knownSize !== null && knownSize <= R2_MULTIPART_CHUNK) {

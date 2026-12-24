@@ -22,11 +22,15 @@
 | **双模式部署** | 同一套 Hono 后端代码同时运行在 **Cloudflare Workers + D1** 与 **Docker / Node.js + 内置 SQLite**，零代码重复、零 C++ 原生编译依赖 |
 | **多存储驱动 & 自动分流** | 支持 **本地磁盘（自部署默认）**、**Cloudflare R2（预签名直传/分片直传）**、**Telegram 私有频道（19 MiB 分片归档）**，R2 接近免费软上限自动分流至 Telegram |
 | **Cloudreve v4 风格 UI** | 基于 **Material UI** 与 **React 19** 构建，支持浅色 / 深色 / 跟随系统、7 套主题配色（默认云海蓝）、可折叠侧栏、列表/网格视图与彩色文件图标 |
-| **五标签系统控制台** | `/admin` 内置「系统概览与配额」「站点与外观」「存储与分流策略」「下载加速节点」「分享与安全」五大管理模块，配置持久化即时生效 |
+| **八标签系统控制台** | `/admin` 内置「系统概览与配额」「站点与外观」「存储与分流策略」「下载加速节点」「分享管理」「账户安全」「审计日志」「备份与告警」八大管理模块，配置持久化即时生效 |
 | **零超额配额熔断** | 内置 R2 容量软/硬上限、R2 Class A/B 月度计数、Worker 每日请求数熔断保护与只读开关，防止免费套餐产生意外账单 |
 | **多下载加速节点** | 支持配置多个下载入口（如 Cloudflare 默认节点 + 国内备案 EdgeOne / ESA CDN 节点），前端实时测速切换，CDN 达月度 80% 配额自动回退 |
 | **并发分片与断点续传** | R2 分片直传（10 MiB × 3 并发）与 Telegram/本地代理并发分片上传（可配并发数 + 流水线 SHA-256 + 全局 429 频控自适应降级 + 多 Bot 池 + 断网自动暂停续传 + 暂停/继续/取消）；下载支持完整 HTTP Range 206 断点续传 |
-| **安全外链分享** | 支持公开分享、提取码保护（PBKDF2-SHA256）、有效期与最大下载次数限制、一键撤销及全端强制下线 |
+| **秒传去重 & 后台哈希** | 上传前使用 Web Worker + `hash-wasm` 在后台线程计算 SHA-256（大文件不卡顿），命中同内容即秒传并引用计数去重；所有引用删尽后才清理底层 R2/Telegram 数据 |
+| **多格式在线预览** | 支持图片缩放、视频/音频 Range 206 拖动播放（兼容 R2 与 Telegram 多分片）、PDF、Markdown（DOMPurify 净化）与代码高亮；HTML/SVG 等高风险类型强制附件下载防 XSS |
+| **WebDAV & 离线下载** | 内置 RFC 4918 WebDAV 服务（`/dav/`，独立应用密码 + 只读模式），支持 rclone/Finder/RaiDrive/Infuse 挂载；内置可断点远程 URL 离线下载与 SSRF 防护 |
+| **增强外链分享** | 支持单文件与**文件夹递归浏览分享**、提取码保护（PBKDF2-SHA256）、有效期/最大下载次数、启用/暂停、二维码、每日访问/下载统计，以及分享页内在线预览（不消耗下载次数） |
+| **企业级安全与运维** | 支持 **TOTP 两步验证**（含一次性恢复码）、**Passkey 无密码登录**（WebAuthn）、操作**审计日志**与 CSV 导出、**D1 每日自动压缩备份至 R2** 与一键恢复、**Telegram 运维告警** |
 
 ---
 
@@ -269,6 +273,20 @@ OpenDrive 内置兼容 RFC 4918 Class 1 / 2 的 WebDAV 服务端（含 `LOCK/UNL
 - **零成本自驱动机制**：无需额外付费队列，Cloudflare Workers 上通过 `ctx.waitUntil` + 前端任务面板轮询 `POST /api/offline/:id/tick` + Cron 兜底续传；自部署模式下直接在进程内连续跑完。
 - **安全与限额**：仅允许 `http://` / `https://`，内置 SSRF 防护（拦截 `localhost`、私有/回环/链路本地 IPv4/IPv6 及重定向跳转内网），支持单文件大小上限、最大并发任务数、取消、重试与删除。
 
+
+### WebDAV 客户端挂载示例
+- **rclone**：`rclone config create opendrive webdav url https://your-api.example.com/dav/ vendor other user admin pass <应用密码>`，随后即可 `rclone ls opendrive:` 或 `rclone mount`。
+- **macOS Finder**：按 `⌘K` → 输入 `https://your-api.example.com/dav/` → 使用独立应用密码连接。
+- **Windows / RaiDrive / Infuse**：协议选 WebDAV (HTTPS)，路径填 `/dav/`，账号默认为 `admin`，密码填控制台生成的应用密码。
+
+## 🔐 安全增强与运维保障
+
+- **TOTP 两步验证与恢复码**：在「系统设置 → 账户安全」中扫码绑定 Google Authenticator / 1Password / Bitwarden 等验证器，同时生成 8 个一次性恢复码。
+- **Passkey（WebAuthn）无密码登录**：支持 Touch ID、Face ID、Windows Hello 与硬件安全密钥（YubiKey）。跨子域或自定义域名部署时请配置 `WEBAUTHN_RP_ID` 与 `WEBAUTHN_ORIGIN`。
+- **审计日志**：自动记录登录成功/失败、上传/秒传、删除、分享创建/撤销、WebDAV 写入与密码重置、离线下载、安全设置与备份恢复等关键操作，支持按动作筛选与 CSV 导出。
+- **每日自动备份与一键恢复**：Cloudflare Cron（`0 19 * * *`，即北京时间次日 03:00）与自部署定时任务自动将 D1/SQLite 全库表导出为 gzip JSON 存入 R2 `backups/` 目录并按保留份数自动轮转；后台支持手动触发、下载备份或上传恢复。
+- **Telegram 运维告警**：复用 `TG_BOT_TOKEN`，在后台「备份与告警」中配置接收告警的 Chat ID（或设置 `TG_NOTIFY_CHAT_ID`），支持配额预警/严重阈值告警、连续登录失败告警、备份失败告警与一键测试通知。
+
 ## ⚙️ 环境变量与 Secrets 说明
 
 | 变量名 | 适用模式 | 必填 | 默认值 | 说明 |
@@ -294,6 +312,9 @@ OpenDrive 内置兼容 RFC 4918 Class 1 / 2 的 WebDAV 服务端（含 `LOCK/UNL
 | `TG_CHANNEL_ID` | 通用 | TG 必填 | — | Telegram 私有频道 ID（`-100` 开头） |
 | `R2_SOFT_LIMIT_BYTES` | 通用 | 否 | CF 8.5 GiB / 自部署 1 TiB | 自动分流软上限（超过后 `auto` 上传自动转存 Telegram） |
 | `R2_HARD_LIMIT_BYTES` | 通用 | 否 | CF 9.5 GiB / 自部署 2 TiB | 写入硬上限（超过后拒绝写入以防超额扣费） |
+| `WEBAUTHN_RP_ID` | 通用 | Passkey 选填 | 自动推断 | Passkey 依赖方域名（如 `drive.example.com`） |
+| `WEBAUTHN_ORIGIN` | 通用 | Passkey 选填 | `APP_ORIGIN` | Passkey 允许的完整前端来源（如 `https://drive.example.com`） |
+| `TG_NOTIFY_CHAT_ID` | 通用 | 否 | 后台可配 | Telegram 运维告警默认接收 Chat ID |
 
 ---
 
