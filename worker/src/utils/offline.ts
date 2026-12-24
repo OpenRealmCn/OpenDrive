@@ -452,7 +452,7 @@ export async function stepOfflineJob(
       }
 
       const fileId = crypto.randomUUID();
-      const storageKey = `files/${fileId}`;
+      const storageKey = driver.id === 'telegram' ? (env.TG_CHANNEL_ID?.trim() || `files/${fileId}`) : `files/${fileId}`;
       const finalFileName = job.file_name?.trim()
         ? sanitizeFilename(job.file_name.trim())
         : probe.fileName;

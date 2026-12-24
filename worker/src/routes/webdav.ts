@@ -666,7 +666,7 @@ async function handlePut(c: Context<{ Bindings: Env }>, segments: string[]): Pro
   }
 
   const fileId = crypto.randomUUID();
-  const storageKey = `files/${fileId}`;
+  const storageKey = driver.id === 'telegram' ? (c.env.TG_CHANNEL_ID?.trim() || `files/${fileId}`) : `files/${fileId}`;
   const now = Date.now();
   let totalBytes = 0;
   let sha256: string | null = null;

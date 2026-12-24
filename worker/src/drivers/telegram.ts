@@ -295,7 +295,7 @@ export class TelegramDriver implements StorageDriver {
     const { pool, channelId } = this.requireConfig();
     const bot = selectBotForChunk(pool, input.chunkIndex);
     const botToken = bot.token;
-    const chatId = input.storageKey || channelId;
+    const chatId = input.storageKey && /^-?\d+$/.test(input.storageKey) ? input.storageKey : channelId;
 
     const bytes =
       input.body instanceof ArrayBuffer
