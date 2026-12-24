@@ -190,32 +190,44 @@ export interface DownloadEndpoint {
   isCdn?: boolean;
 }
 
+export type ShareTargetType = 'file' | 'folder';
+
 export interface ShareItem {
   token: string;
+  targetType?: ShareTargetType;
   fileId: string;
+  folderId?: string | null;
   fileName?: string;
   fileSize?: number;
   hasPassword: boolean;
+  enabled?: boolean;
   expiresAt: number | null;
   maxDownloads: number | null;
   downloadCount: number;
+  viewCount?: number;
+  uniqueVisitors?: number;
+  lastAccessedAt?: number | null;
   createdAt: number;
   url: string;
 }
 
 export interface PublicShareInfo {
   token: string;
+  targetType?: ShareTargetType;
   fileName: string;
   fileSize: number;
   mime: string;
   driver: DriverId;
   hasPassword: boolean;
   verified: boolean;
+  enabled?: boolean;
+  disabled?: boolean;
   expired: boolean;
   exhausted: boolean;
   expiresAt: number | null;
   maxDownloads: number | null;
   downloadCount: number;
+  viewCount?: number;
 }
 
 export interface QuotaMetric {
@@ -258,3 +270,101 @@ export interface AdminSettingsPayload {
   r2SoftLimitBytes?: number;
   r2HardLimitBytes?: number;
 }
+
+// --- Share Enhancements & Ops/Security Types ---
+
+export interface ShareDailyStat {
+  date: string;
+  views: number;
+  downloads: number;
+  uniqueVisitors: number;
+}
+
+export interface ShareStatsResponse {
+  token: string;
+  viewCount: number;
+  downloadCount: number;
+  uniqueVisitors: number;
+  lastAccessedAt: number | null;
+  daily: ShareDailyStat[];
+}
+
+export interface PublicShareBrowseResult {
+  folder: { id: string; name: string; path: string };
+  breadcrumbs: Array<{ id: string; name: string; path: string }>;
+  folders: FolderItem[];
+  files: FileItem[];
+  page: number;
+  limit: number;
+  totalFiles: number;
+  totalFolders: number;
+}
+
+export interface PasskeyItem {
+  id: string;
+  credentialId: string;
+  name: string;
+  deviceType: string | null;
+  backedUp: boolean;
+  createdAt: number;
+  lastUsedAt: number | null;
+}
+
+export interface SecurityStatus {
+  totpEnabled: boolean;
+  totpEnabledAt: number | null;
+  remainingRecoveryCodes: number;
+  passkeys: PasskeyItem[];
+  webauthnRpId: string;
+  webauthnOrigin: string;
+}
+
+export interface AuditLogItem {
+  id: string;
+  action: string;
+  target: string | null;
+  meta: Record<string, unknown> | null;
+  ip: string | null;
+  userAgent: string | null;
+  createdAt: number;
+}
+
+export interface AuditLogListResult {
+  items: AuditLogItem[];
+  total: number;
+  page: number;
+  limit: number;
+  retentionDays: number;
+}
+
+export interface BackupItem {
+  name: string;
+  key: string;
+  size: number;
+  uploadedAt: number;
+  rowCount?: number;
+  tableCount?: number;
+}
+
+export interface BackupListResult {
+  backups: BackupItem[];
+  retentionCount: number;
+}
+
+export interface AlertConfig {
+  enabled: boolean;
+  chatId: string;
+  quotaWarningPercent: number;
+  quotaCriticalPercent: number;
+  notifyLoginFailure: boolean;
+  notifyBackupFailure: boolean;
+}
+
+export const DEFAULT_ALERT_CONFIG: AlertConfig = {
+  enabled: false,
+  chatId: '',
+  quotaWarningPercent: 80,
+  quotaCriticalPercent: 95,
+  notifyLoginFailure: true,
+  notifyBackupFailure: true,
+};

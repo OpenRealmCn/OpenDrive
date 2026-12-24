@@ -33,7 +33,11 @@ export async function verifyShareCookie(
 ): Promise<boolean> {
   const secret = c.env.SESSION_SECRET?.trim();
   if (!secret) return false;
-  const raw = getCookie(c, `${SHARE_COOKIE_PREFIX}${shareToken}`);
+  const raw =
+    getCookie(c, `${SHARE_COOKIE_PREFIX}${shareToken}`) ||
+    c.req.header('X-Share-Token') ||
+    c.req.query('unlock') ||
+    '';
   if (!raw) return false;
   const payload = await verifyPayload<ShareSessionPayload>(secret, raw);
   return Boolean(payload && payload.sub === 'share' && payload.token === shareToken);

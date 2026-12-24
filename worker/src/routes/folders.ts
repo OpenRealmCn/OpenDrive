@@ -1,3 +1,4 @@
+import { audit } from '../utils/audit';
 import type { FileItem, FolderItem } from '@shared/types';
 import { Hono } from 'hono';
 import { getDriverById } from '../drivers/router';
@@ -386,11 +387,19 @@ folderRoutes.delete('/:id', async (c) => {
         .run();
     }
 
+    await c.env.DB.prepare(
+      `UPDATE shares SET revoked_at = ? WHERE folder_id = ? AND revoked_at IS NULL`
+    )
+      .bind(now, fid)
+      .run();
     await c.env.DB.prepare('UPDATE folders SET deleted_at = ?, updated_at = ? WHERE id = ?')
       .bind(now, now, fid)
       .run();
   }
 
-  await recordQuotaDelta(c.env.DB, { workerRequests: 1 }).catch(() => {});
+  await Promise.all([
+    recordQuotaDelta(c.env.DB, { workerRequests: 1 }).catch(() => {}),
+    audit(c, 'folder.delete', id, { folderCount: folderIds.length, force }),
+  ]);
   return jsonOk(c, { deleted: true, folderCount: folderIds.length });
 });

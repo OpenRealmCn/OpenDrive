@@ -42,6 +42,7 @@ interface Props {
   sortOrder: SortOrder;
   downloadingFileId: string | null;
   onOpenFolder: (folderId: string) => void;
+  onShareFolder?: (folder: FolderItem) => void;
   onRenameFolder: (folder: FolderItem) => void;
   onDeleteFolder: (folder: FolderItem) => void;
   onDownloadFile: (file: FileItem) => void;
@@ -83,6 +84,7 @@ export function FileList({
   sortOrder,
   downloadingFileId,
   onOpenFolder,
+  onShareFolder,
   onRenameFolder,
   onDeleteFolder,
   onDownloadFile,
@@ -197,6 +199,13 @@ export function FileList({
                         <EditOutlinedIcon fontSize="small" />
                       </IconButton>
                     </Tooltip>
+                    {onShareFolder && (
+                      <Tooltip title="分享文件夹">
+                        <IconButton size="small" onClick={() => onShareFolder(folder)}>
+                          <ShareOutlinedIcon fontSize="small" />
+                        </IconButton>
+                      </Tooltip>
+                    )}
                     <Tooltip title="删除">
                       <IconButton size="small" color="error" onClick={() => onDeleteFolder(folder)}>
                         <DeleteOutlineIcon fontSize="small" />

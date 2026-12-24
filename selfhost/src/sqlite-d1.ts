@@ -133,6 +133,52 @@ export class SqliteD1Database {
     }
   }
 
+  /**
+   * Apply all *.sql files in migrationsDir in sorted order, tracked in _migrations.
+   * Idempotent: already-applied migrations are skipped.
+   */
+  applyMigrationsDir(migrationsDir: string): string[] {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS _migrations (
+        name TEXT PRIMARY KEY,
+        applied_at INTEGER NOT NULL
+      );
+    `);
+
+    const appliedRows = this.db
+      .prepare('SELECT name FROM _migrations')
+      .all() as Array<{ name: string }>;
+    const applied = new Set(appliedRows.map((r) => r.name));
+
+    const entries = fs
+      .readdirSync(migrationsDir)
+      .filter((f) => f.endsWith('.sql'))
+      .sort((a, b) => a.localeCompare(b));
+
+    const newlyApplied: string[] = [];
+    for (const name of entries) {
+      if (applied.has(name)) continue;
+      const sql = fs.readFileSync(path.join(migrationsDir, name), 'utf8');
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        this.db.exec(sql);
+        this.db
+          .prepare('INSERT INTO _migrations (name, applied_at) VALUES (?, ?)')
+          .run(name, Date.now());
+        this.db.exec('COMMIT');
+        newlyApplied.push(name);
+      } catch (err) {
+        try {
+          this.db.exec('ROLLBACK');
+        } catch {
+          // ignore
+        }
+        throw new Error(`Migration ${name} failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    return newlyApplied;
+  }
+
   prepare(query: string): D1PreparedStatement {
     return new SqliteD1PreparedStatement(this.db, query) as unknown as D1PreparedStatement;
   }

@@ -18,6 +18,10 @@ export interface Env {
   TG_ENABLED: string;
   TG_CHANNEL_ID: string;
   LOCAL_STORAGE?: string;
+  WEBAUTHN_RP_ID?: string;
+  WEBAUTHN_ORIGIN?: string;
+  TG_NOTIFY_CHAT_ID?: string;
+  TG_API_BASE?: string;
 
   // Secrets (injected via `wrangler secret put`)
   ADMIN_PASSWORD_HASH: string;

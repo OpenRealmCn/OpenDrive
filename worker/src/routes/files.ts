@@ -1,3 +1,4 @@
+import { audit } from '../utils/audit';
 import {
   DOWNLOAD_SIGN_TTL_SEC,
   TG_SINGLE_REQ_MAX_BYTES,
@@ -153,6 +154,7 @@ fileRoutes.delete('/:id', async (c) => {
     r2ClassA: existing.driver === 'r2' ? 1 : 0,
   }).catch(() => {});
 
+  await audit(c, 'file.delete', id, { driver: existing.driver });
   return jsonOk(c, { deleted: true, id });
 });
 

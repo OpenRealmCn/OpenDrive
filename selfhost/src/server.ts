@@ -5,7 +5,13 @@ import { fileURLToPath } from 'node:url';
 import { serve } from '@hono/node-server';
 import type { R2DownloadMode } from '@shared/types';
 import type { Env } from '../../worker/src/env';
-import { app, cleanupExpiredUploads } from '../../worker/src/index';
+import {
+  app,
+  checkAndNotifyQuotas,
+  cleanupExpiredUploads,
+  cleanupOldAuditLogs,
+  runDailyBackupJob,
+} from '../../worker/src/index';
 import { LocalR2Bucket } from './local-r2';
 import { resolveRuntimeSecrets } from './secrets';
 import { SqliteD1Database } from './sqlite-d1';
@@ -40,17 +46,22 @@ function findExistingPath(candidates: string[]): string | null {
   return null;
 }
 
-function resolveMigrationSql(): string {
+function resolveMigrationsDir(): string {
+  if (process.env.MIGRATION_SQL_PATH) {
+    const p = path.resolve(process.env.MIGRATION_SQL_PATH);
+    if (fs.existsSync(p)) {
+      return fs.statSync(p).isDirectory() ? p : path.dirname(p);
+    }
+  }
   const found = findExistingPath([
-    process.env.MIGRATION_SQL_PATH || '',
-    path.resolve(__dirname, '../../worker/migrations/0001_init.sql'),
-    path.resolve(__dirname, '../migrations/0001_init.sql'),
-    path.resolve(process.cwd(), 'worker/migrations/0001_init.sql'),
+    path.resolve(__dirname, '../../worker/migrations'),
+    path.resolve(__dirname, '../migrations'),
+    path.resolve(process.cwd(), 'worker/migrations'),
   ]);
   if (!found) {
-    throw new Error('Could not locate worker/migrations/0001_init.sql');
+    throw new Error('Could not locate worker/migrations directory');
   }
-  return fs.readFileSync(found, 'utf8');
+  return found;
 }
 
 function resolveStaticDir(): string | null {
@@ -160,8 +171,9 @@ export async function createSelfHostRuntime(opts?: {
   const dataDir = path.resolve(opts?.dataDir ?? procEnv.DATA_DIR ?? './data');
   fs.mkdirSync(dataDir, { recursive: true });
 
-  const migrationSql = resolveMigrationSql();
-  const sqliteDb = new SqliteD1Database(path.join(dataDir, 'opendrive.db'), migrationSql);
+  const migrationsDir = resolveMigrationsDir();
+  const sqliteDb = new SqliteD1Database(path.join(dataDir, 'opendrive.db'));
+  sqliteDb.applyMigrationsDir(migrationsDir);
   const localBucket = new LocalR2Bucket(path.join(dataDir, 'storage'));
   const secrets = await resolveRuntimeSecrets(dataDir, procEnv);
 
@@ -192,6 +204,10 @@ export async function createSelfHostRuntime(opts?: {
     TG_ENABLED: procEnv.TG_ENABLED ?? ((procEnv.TG_BOT_TOKEN || procEnv.TG_BOT_TOKENS) && procEnv.TG_CHANNEL_ID ? 'true' : 'false'),
     TG_CHANNEL_ID: procEnv.TG_CHANNEL_ID || '',
     LOCAL_STORAGE: localStorageFlag,
+    WEBAUTHN_RP_ID: procEnv.WEBAUTHN_RP_ID,
+    WEBAUTHN_ORIGIN: procEnv.WEBAUTHN_ORIGIN,
+    TG_NOTIFY_CHAT_ID: procEnv.TG_NOTIFY_CHAT_ID,
+    TG_API_BASE: procEnv.TG_API_BASE,
     ADMIN_PASSWORD_HASH: secrets.adminPasswordHash,
     SESSION_SECRET: secrets.sessionSecret,
     DOWNLOAD_SIGN_SECRET: secrets.downloadSignSecret,
@@ -258,12 +274,16 @@ async function main(): Promise<void> {
     }
   );
 
-  // Run expired-upload & soft-delete cleanup every 6 hours
+  // Run expired-upload, audit retention & quota alert check every 6 hours
   const SIX_HOURS_MS = 6 * 60 * 60 * 1000;
   const cleanupTimer = setInterval(() => {
-    cleanupExpiredUploads(runtime.env)
-      .then((summary) => {
-        console.log('[OpenDrive Cleanup]', JSON.stringify(summary));
+    Promise.all([
+      cleanupExpiredUploads(runtime.env),
+      cleanupOldAuditLogs(runtime.env.DB).catch(() => 0),
+      checkAndNotifyQuotas(runtime.env).catch(() => ({ checked: 0, sent: 0 })),
+    ])
+      .then(([summary, auditDeleted, quotaAlerts]) => {
+        console.log('[OpenDrive Cleanup]', JSON.stringify({ ...summary, auditDeleted, quotaAlerts }));
       })
       .catch((err) => {
         console.error('[OpenDrive Cleanup Error]', err);
@@ -271,9 +291,23 @@ async function main(): Promise<void> {
   }, SIX_HOURS_MS);
   cleanupTimer.unref();
 
+  // Run daily database backup every 24 hours
+  const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+  const backupTimer = setInterval(() => {
+    runDailyBackupJob(runtime.env)
+      .then((res) => {
+        console.log('[OpenDrive Daily Backup]', JSON.stringify(res));
+      })
+      .catch((err) => {
+        console.error('[OpenDrive Daily Backup Error]', err);
+      });
+  }, ONE_DAY_MS);
+  backupTimer.unref();
+
   const shutdown = (signal: string) => {
     console.log(`[OpenDrive Self-Hosted] Received ${signal}, shutting down...`);
     clearInterval(cleanupTimer);
+    clearInterval(backupTimer);
     server.close(() => {
       runtime.sqliteDb.close();
       process.exit(0);

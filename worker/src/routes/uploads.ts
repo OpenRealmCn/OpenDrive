@@ -1,3 +1,4 @@
+import { audit } from '../utils/audit';
 import {
   R2_DEFAULT_CHUNK_SIZE,
   R2_MAX_SIGN_PARTS,
@@ -629,11 +630,18 @@ uploadRoutes.post('/:sessionId/complete', async (c) => {
     c.env.DB.prepare('DELETE FROM upload_sessions WHERE id = ?').bind(session.id),
   ]);
 
-  await recordQuotaDelta(c.env.DB, {
-    workerRequests: 1,
-    r2ClassA: session.driver === 'r2' ? 1 : 0,
-    r2ClassB: session.driver === 'r2' ? 1 : 0, // head() verification
-  }).catch(() => {});
+  await Promise.all([
+    recordQuotaDelta(c.env.DB, {
+      workerRequests: 1,
+      r2ClassA: session.driver === 'r2' ? 1 : 0,
+      r2ClassB: session.driver === 'r2' ? 1 : 0, // head() verification
+    }).catch(() => {}),
+    audit(c, 'upload.complete', file.id, {
+      name: file.name,
+      size: file.size,
+      driver: file.driver,
+    }),
+  ]);
 
   return jsonOk(c, {
     id: file.id,
