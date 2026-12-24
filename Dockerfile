@@ -37,7 +37,7 @@ ENV NODE_ENV=production \
     HOST=0.0.0.0 \
     DATA_DIR=/data \
     STATIC_DIR=/app/web/dist \
-    MIGRATION_SQL_PATH=/app/worker/migrations/0001_init.sql
+    MIGRATION_SQL_PATH=/app/worker/migrations
 
 # Install only production dependencies for @opendrive/selfhost
 COPY package.json package-lock.json ./
@@ -50,7 +50,7 @@ RUN npm ci --omit=dev --workspace=selfhost && npm cache clean --force
 # Copy compiled artifacts & SQLite migration
 COPY --from=builder /app/selfhost/dist/server.mjs ./selfhost/dist/server.mjs
 COPY --from=builder /app/web/dist ./web/dist
-COPY --from=builder /app/worker/migrations/0001_init.sql ./worker/migrations/0001_init.sql
+COPY --from=builder /app/worker/migrations ./worker/migrations
 
 RUN mkdir -p /data && chown -R node:node /app /data
 

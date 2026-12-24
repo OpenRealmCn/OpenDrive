@@ -40,17 +40,22 @@ function findExistingPath(candidates: string[]): string | null {
   return null;
 }
 
-function resolveMigrationSql(): string {
+function resolveMigrationsDir(): string {
+  if (process.env.MIGRATION_SQL_PATH && fs.existsSync(process.env.MIGRATION_SQL_PATH)) {
+    const stat = fs.statSync(process.env.MIGRATION_SQL_PATH);
+    return stat.isDirectory()
+      ? path.resolve(process.env.MIGRATION_SQL_PATH)
+      : path.dirname(path.resolve(process.env.MIGRATION_SQL_PATH));
+  }
   const found = findExistingPath([
-    process.env.MIGRATION_SQL_PATH || '',
-    path.resolve(__dirname, '../../worker/migrations/0001_init.sql'),
-    path.resolve(__dirname, '../migrations/0001_init.sql'),
-    path.resolve(process.cwd(), 'worker/migrations/0001_init.sql'),
+    path.resolve(__dirname, '../../worker/migrations'),
+    path.resolve(__dirname, '../migrations'),
+    path.resolve(process.cwd(), 'worker/migrations'),
   ]);
   if (!found) {
-    throw new Error('Could not locate worker/migrations/0001_init.sql');
+    throw new Error('Could not locate worker/migrations directory');
   }
-  return fs.readFileSync(found, 'utf8');
+  return found;
 }
 
 function resolveStaticDir(): string | null {
@@ -160,8 +165,9 @@ export async function createSelfHostRuntime(opts?: {
   const dataDir = path.resolve(opts?.dataDir ?? procEnv.DATA_DIR ?? './data');
   fs.mkdirSync(dataDir, { recursive: true });
 
-  const migrationSql = resolveMigrationSql();
-  const sqliteDb = new SqliteD1Database(path.join(dataDir, 'opendrive.db'), migrationSql);
+  const migrationsDir = resolveMigrationsDir();
+  const sqliteDb = new SqliteD1Database(path.join(dataDir, 'opendrive.db'));
+  sqliteDb.applyMigrationsDir(migrationsDir);
   const localBucket = new LocalR2Bucket(path.join(dataDir, 'storage'));
   const secrets = await resolveRuntimeSecrets(dataDir, procEnv);
 
@@ -192,6 +198,8 @@ export async function createSelfHostRuntime(opts?: {
     TG_ENABLED: procEnv.TG_ENABLED ?? ((procEnv.TG_BOT_TOKEN || procEnv.TG_BOT_TOKENS) && procEnv.TG_CHANNEL_ID ? 'true' : 'false'),
     TG_CHANNEL_ID: procEnv.TG_CHANNEL_ID || '',
     LOCAL_STORAGE: localStorageFlag,
+    SELFHOST_MODE: 'true',
+    OFFLINE_ALLOW_PRIVATE_HOSTS: procEnv.OFFLINE_ALLOW_PRIVATE_HOSTS,
     ADMIN_PASSWORD_HASH: secrets.adminPasswordHash,
     SESSION_SECRET: secrets.sessionSecret,
     DOWNLOAD_SIGN_SECRET: secrets.downloadSignSecret,
@@ -213,7 +221,13 @@ export async function createSelfHostRuntime(opts?: {
 
   const fetchHandler = async (req: Request): Promise<Response> => {
     const { pathname } = new URL(req.url);
-    if (pathname.startsWith('/api/') || pathname === '/api' || pathname.startsWith('/d/')) {
+    if (
+      pathname.startsWith('/api/') ||
+      pathname === '/api' ||
+      pathname.startsWith('/d/') ||
+      pathname === '/dav' ||
+      pathname.startsWith('/dav/')
+    ) {
       return app.fetch(req, env, executionCtx);
     }
     if (staticDir) {

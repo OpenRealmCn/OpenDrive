@@ -10,7 +10,11 @@ import { downloadRoutes } from './routes/download';
 import { fileRoutes } from './routes/files';
 import { folderRoutes } from './routes/folders';
 import { adminShareRoutes, publicShareRoutes } from './routes/shares';
+import { offlineRoutes } from './routes/offline';
 import { uploadRoutes } from './routes/uploads';
+import { webdavRoutes } from './routes/webdav';
+import { webdavAdminRoutes } from './routes/webdavAdmin';
+import { resumeStalledOfflineJobs } from './utils/offline';
 import {
   filterAvailableEndpoints,
   getConfiguredEndpoints,
@@ -25,6 +29,9 @@ export { cleanupExpiredUploads };
 
 // Strict CORS anchored to APP_ORIGIN (supports localhost during local dev)
 app.use('*', async (c, next) => {
+  if (c.req.path === '/dav' || c.req.path.startsWith('/dav/')) {
+    return next();
+  }
   const configuredOrigin = (c.env.APP_ORIGIN || '').replace(/\/+$/, '');
   const middleware = cors({
     origin: (origin) => {
@@ -89,11 +96,18 @@ app.route('/api/files', fileRoutes);
 app.route('/api/uploads', uploadRoutes);
 app.route('/api/shares', adminShareRoutes);
 app.route('/api/s', publicShareRoutes);
+app.route('/api/admin/webdav', webdavAdminRoutes);
 app.route('/api/admin', adminRoutes);
+app.route('/api/offline', offlineRoutes);
 
 // Mount data plane download route (enforce Worker daily hard circuit breaker)
 app.use('/d/*', quotaGuard);
 app.route('/d', downloadRoutes);
+
+// Mount WebDAV (RFC 4918)
+app.use('/dav', quotaGuard);
+app.use('/dav/*', quotaGuard);
+app.route('/dav', webdavRoutes);
 
 app.notFound((c) => jsonError(c, 'NOT_FOUND', '接口不存在', 404));
 
@@ -106,9 +120,14 @@ export default {
   fetch: app.fetch,
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext) {
     ctx.waitUntil(
-      cleanupExpiredUploads(env).then((summary) => {
-        console.log('OpenDrive cleanup summary:', JSON.stringify(summary));
-      })
+      Promise.all([
+        cleanupExpiredUploads(env).then((summary) => {
+          console.log('OpenDrive cleanup summary:', JSON.stringify(summary));
+        }),
+        resumeStalledOfflineJobs(env).then((summary) => {
+          console.log('OpenDrive offline resume summary:', JSON.stringify(summary));
+        }),
+      ])
     );
   },
 };

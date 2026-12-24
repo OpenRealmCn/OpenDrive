@@ -261,6 +261,82 @@ export class LocalR2Bucket {
     };
   }
 
+
+  private multipartPartKey(uploadId: string, partNumber: number): string {
+    return `.multipart/${uploadId}/part-${String(partNumber).padStart(6, '0')}`;
+  }
+
+  private multipartDir(uploadId: string): string {
+    return this.resolveSafePath(`.multipart/${uploadId}`);
+  }
+
+  async createMultipartUpload(
+    key: string,
+    _options?: R2MultipartOptions
+  ): Promise<R2MultipartUpload> {
+    this.resolveSafePath(key);
+    const uploadId = crypto.randomUUID();
+    await fsp.mkdir(this.multipartDir(uploadId), { recursive: true });
+    return this.resumeMultipartUpload(key, uploadId);
+  }
+
+  resumeMultipartUpload(key: string, uploadId: string): R2MultipartUpload {
+    this.resolveSafePath(key);
+    const self = this;
+    return {
+      key,
+      uploadId,
+      async uploadPart(
+        partNumber: number,
+        value: ReadableStream | ArrayBuffer | ArrayBufferView | string | Blob
+      ): Promise<R2UploadedPart> {
+        const partKey = self.multipartPartKey(uploadId, partNumber);
+        const obj = await self.put(partKey, value);
+        return {
+          partNumber,
+          etag: obj.etag,
+        };
+      },
+      async abort(): Promise<void> {
+        const dir = self.multipartDir(uploadId);
+        await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+      },
+      async complete(uploadedParts: R2UploadedPart[]): Promise<R2Object> {
+        const sorted = uploadedParts.slice().sort((a, b) => a.partNumber - b.partNumber);
+        const filePath = self.resolveSafePath(key);
+        await fsp.mkdir(path.dirname(filePath), { recursive: true });
+        const tmpPath = `${filePath}.tmp.${crypto.randomUUID()}`;
+        const hash = crypto.createHash('md5');
+        const ws = fs.createWriteStream(tmpPath);
+
+        try {
+          for (const part of sorted) {
+            const partPath = self.resolveSafePath(self.multipartPartKey(uploadId, part.partNumber));
+            const rs = fs.createReadStream(partPath);
+            for await (const chunk of rs) {
+              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+              hash.update(buf);
+              if (!ws.write(buf)) {
+                await new Promise<void>((resolve) => ws.once('drain', resolve));
+              }
+            }
+          }
+          await new Promise<void>((resolve, reject) => {
+            ws.end((err?: Error | null) => (err ? reject(err) : resolve()));
+          });
+          await fsp.rename(tmpPath, filePath);
+          const st = await fsp.stat(filePath);
+          await fsp.rm(self.multipartDir(uploadId), { recursive: true, force: true }).catch(() => {});
+          return self.makeR2Object(key, st.size, st.mtimeMs, hash.digest('hex'));
+        } catch (err) {
+          ws.destroy();
+          await fsp.unlink(tmpPath).catch(() => {});
+          throw err;
+        }
+      },
+    } as unknown as R2MultipartUpload;
+  }
+
   asR2Bucket(): R2Bucket {
     return this as unknown as R2Bucket;
   }
