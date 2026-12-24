@@ -253,6 +253,22 @@ server {
 
 ---
 
+## 🔌 WebDAV 挂载与离线下载
+
+### WebDAV 接口（`/dav/`）
+OpenDrive 内置兼容 RFC 4918 Class 1 / 2 的 WebDAV 服务端（含 `LOCK/UNLOCK` 兼容桩，可直接适配 Windows 资源管理器、macOS Finder、RaiDrive、rclone、Infuse 等客户端）：
+- **独立应用密码**：在管理后台「存储与分流策略 → WebDAV 挂载」中开启，独立生成/重置应用密码（PBKDF2 哈希存储，与管理员密码隔离），并支持一键切换只读模式；认证失败受与登录相同的防暴力破解锁定保护。
+- **支持方法**：`OPTIONS`、`PROPFIND`（Depth 0/1，拒绝 `infinity`）、`PROPPATCH`、`MKCOL`、`GET`/`HEAD`（支持 `Range` 断点续传与视频拖动）、`PUT`、`DELETE`、`COPY`、`MOVE`、`LOCK`/`UNLOCK`。
+- **部署限制说明**：
+  - **Cloudflare Workers 免费版单次请求体上限为 100 MB**：通过 WebDAV `PUT` 上传超过 100 MB 的大文件在 Cloudflare Workers 上可能被平台拦截，大文件请使用网页端分片上传或切换为 Docker/Node 自部署模式。
+  - **Telegram 后端读取**：通过 WebDAV 读取 Telegram 存储的大文件会按 19 MiB 分片流式透传（chunk-by-chunk），无需将整文件缓存在内存中。
+
+### 离线下载（远程 URL 拉取）
+在网盘工具栏点击「离线下载」即可提交一个或多个 `http://` / `https://` 链接，将远端文件直接拉取到当前目录（支持 `auto` / `r2` / `telegram` 存储分流）：
+- **可断点分步拉取**：先通过 `HEAD`（或 `Range: bytes=0-0`）探测文件大小、`Content-Disposition` 文件名与是否支持 `Accept-Ranges`；支持 Range 的源站会按步分段写入 R2 Multipart（8 MiB/片）或 Telegram（19 MiB/片），并在 D1 中记录进度。
+- **零成本自驱动机制**：无需额外付费队列，Cloudflare Workers 上通过 `ctx.waitUntil` + 前端任务面板轮询 `POST /api/offline/:id/tick` + Cron 兜底续传；自部署模式下直接在进程内连续跑完。
+- **安全与限额**：仅允许 `http://` / `https://`，内置 SSRF 防护（拦截 `localhost`、私有/回环/链路本地 IPv4/IPv6 及重定向跳转内网），支持单文件大小上限、最大并发任务数、取消、重试与删除。
+
 ## ⚙️ 环境变量与 Secrets 说明
 
 | 变量名 | 适用模式 | 必填 | 默认值 | 说明 |

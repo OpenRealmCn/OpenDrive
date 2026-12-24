@@ -286,3 +286,47 @@ export interface AdminSettingsPayload {
   r2SoftLimitBytes?: number;
   r2HardLimitBytes?: number;
 }
+
+// ---- WebDAV & Offline Download ----
+
+export interface WebDavConfig {
+  enabled: boolean;
+  readOnly: boolean;
+  username: string;
+  hasPassword: boolean;
+  passwordUpdatedAt: number | null;
+}
+
+export interface WebDavUpdatePayload {
+  enabled?: boolean;
+  readOnly?: boolean;
+  username?: string;
+}
+
+export type OfflineJobStatus = 'queued' | 'running' | 'done' | 'error' | 'canceled';
+
+export interface OfflineJobItem {
+  id: string;
+  url: string;
+  fileName: string | null;
+  folderId: string | null;
+  driverChoice: UploadDriverChoice;
+  resolvedDriver: DriverId | null;
+  fileId: string | null;
+  status: OfflineJobStatus;
+  totalBytes: number | null;
+  downloadedBytes: number;
+  acceptRanges: boolean;
+  mime: string;
+  errorMessage: string | null;
+  retryCount: number;
+  createdAt: number;
+  updatedAt: number;
+  completedAt: number | null;
+}
+
+export interface OfflineConfig {
+  maxFileSizeBytes: number;
+  maxConcurrentJobs: number;
+  singleStepMaxBytes: number;
+}

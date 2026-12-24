@@ -436,6 +436,7 @@ export class TelegramDriver implements StorageDriver {
     file: { id: string; size: number; mime: string; storageKey: string };
     chunks: Array<{ chunkIndex: number; size: number; remoteId: string; remoteMeta?: string }>;
     range: ByteRange;
+    maxChunks?: number;
   }): Promise<{
     stream: ReadableStream<Uint8Array>;
     actualRange: ByteRange;
@@ -444,7 +445,7 @@ export class TelegramDriver implements StorageDriver {
     const { slices, actualRange } = locateTelegramChunks(
       input.chunks,
       input.range,
-      TG_MAX_CHUNKS_PER_REQ
+      input.maxChunks ?? TG_MAX_CHUNKS_PER_REQ
     );
 
     let sliceCursor = 0;

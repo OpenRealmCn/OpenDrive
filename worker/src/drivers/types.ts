@@ -68,6 +68,7 @@ export interface StorageDriver {
     file: { id: string; size: number; mime: string; storageKey: string };
     chunks: Array<{ chunkIndex: number; size: number; remoteId: string; remoteMeta?: string }>;
     range: ByteRange;
+    maxChunks?: number;
   }): Promise<{
     stream: ReadableStream<Uint8Array>;
     actualRange: ByteRange;

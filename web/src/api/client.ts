@@ -17,6 +17,11 @@ import type {
   UploadPrecheckRequest,
   UploadPrecheckResponse,
   UploadSessionStatus,
+  OfflineConfig,
+  OfflineJobItem,
+  UploadDriverChoice,
+  WebDavConfig,
+  WebDavUpdatePayload,
 } from '@shared/types';
 
 export const API_BASE = ((import.meta.env.VITE_API_BASE as string | undefined) || '').replace(
@@ -196,6 +201,52 @@ export const api = {
     quota: () => apiFetch<QuotaStatus>('/api/admin/quota'),
     updateSettings: (payload: AdminSettingsPayload) =>
       apiFetch<QuotaStatus>('/api/admin/settings', {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }),
+  },
+  webdav: {
+    getConfig: () => apiFetch<WebDavConfig>('/api/admin/webdav'),
+    updateConfig: (payload: WebDavUpdatePayload) =>
+      apiFetch<WebDavConfig>('/api/admin/webdav', {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }),
+    resetPassword: () =>
+      apiFetch<{ password: string; config: WebDavConfig }>('/api/admin/webdav/reset-password', {
+        method: 'POST',
+      }),
+  },
+  offline: {
+    list: () => apiFetch<{ jobs: OfflineJobItem[]; config: OfflineConfig }>('/api/offline'),
+    create: (payload: {
+      urls: string[];
+      fileName?: string;
+      folderId?: string | null;
+      driver?: UploadDriverChoice;
+    }) =>
+      apiFetch<{ jobs: OfflineJobItem[] }>('/api/offline', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    tick: (id: string) =>
+      apiFetch<{ job: OfflineJobItem }>(`/api/offline/${encodeURIComponent(id)}/tick`, {
+        method: 'POST',
+      }),
+    cancel: (id: string) =>
+      apiFetch<{ job: OfflineJobItem }>(`/api/offline/${encodeURIComponent(id)}/cancel`, {
+        method: 'POST',
+      }),
+    retry: (id: string) =>
+      apiFetch<{ job: OfflineJobItem }>(`/api/offline/${encodeURIComponent(id)}/retry`, {
+        method: 'POST',
+      }),
+    delete: (id: string) =>
+      apiFetch<{ deleted: boolean }>(`/api/offline/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      }),
+    updateConfig: (payload: Partial<OfflineConfig>) =>
+      apiFetch<OfflineConfig>('/api/offline/config', {
         method: 'PUT',
         body: JSON.stringify(payload),
       }),

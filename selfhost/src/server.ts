@@ -31,6 +31,7 @@ const MIME_TYPES: Record<string, string> = {
   '.ttf': 'font/ttf',
   '.txt': 'text/plain; charset=utf-8',
   '.map': 'application/json; charset=utf-8',
+  '.wasm': 'application/wasm',
 };
 
 function findExistingPath(candidates: string[]): string | null {
@@ -42,9 +43,14 @@ function findExistingPath(candidates: string[]): string | null {
 
 function resolveMigrationsDir(): string {
   const explicitSql = process.env.MIGRATION_SQL_PATH?.trim();
+  if (explicitSql && fs.existsSync(explicitSql)) {
+    const stat = fs.statSync(explicitSql);
+    return stat.isDirectory()
+      ? path.resolve(explicitSql)
+      : path.dirname(path.resolve(explicitSql));
+  }
   const candidates = [
     process.env.MIGRATIONS_DIR || '',
-    explicitSql ? path.dirname(explicitSql) : '',
     path.resolve(__dirname, '../../worker/migrations'),
     path.resolve(__dirname, '../migrations'),
     path.resolve(process.cwd(), 'worker/migrations'),
@@ -196,6 +202,8 @@ export async function createSelfHostRuntime(opts?: {
     TG_ENABLED: procEnv.TG_ENABLED ?? ((procEnv.TG_BOT_TOKEN || procEnv.TG_BOT_TOKENS) && procEnv.TG_CHANNEL_ID ? 'true' : 'false'),
     TG_CHANNEL_ID: procEnv.TG_CHANNEL_ID || '',
     LOCAL_STORAGE: localStorageFlag,
+    SELFHOST_MODE: 'true',
+    OFFLINE_ALLOW_PRIVATE_HOSTS: procEnv.OFFLINE_ALLOW_PRIVATE_HOSTS,
     ADMIN_PASSWORD_HASH: secrets.adminPasswordHash,
     SESSION_SECRET: secrets.sessionSecret,
     DOWNLOAD_SIGN_SECRET: secrets.downloadSignSecret,
@@ -217,7 +225,13 @@ export async function createSelfHostRuntime(opts?: {
 
   const fetchHandler = async (req: Request): Promise<Response> => {
     const { pathname } = new URL(req.url);
-    if (pathname.startsWith('/api/') || pathname === '/api' || pathname.startsWith('/d/')) {
+    if (
+      pathname.startsWith('/api/') ||
+      pathname === '/api' ||
+      pathname.startsWith('/d/') ||
+      pathname === '/dav' ||
+      pathname.startsWith('/dav/')
+    ) {
       return app.fetch(req, env, executionCtx);
     }
     if (staticDir) {

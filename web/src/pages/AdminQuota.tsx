@@ -66,6 +66,7 @@ import { useTheme } from '@mui/material/styles';
 import { useCallback, useEffect, useState } from 'react';
 import { api, probeSingleEndpoint, type ProbedEndpoint } from '../api/client';
 import { AppShell, type NavSection } from '../components/AppShell';
+import { WebDavSettingsCard } from '../components/WebDavSettingsCard';
 import { formatBytes } from '../download/downloader';
 import { THEME_PRESETS } from '../theme/cloudreveTheme';
 import { DEFAULT_SITE_CONFIG, useAppTheme } from '../theme/ThemeContext';
@@ -1048,6 +1049,7 @@ export function AdminQuota({ initialTab = 'overview', onNavigate, onLoggedOut }:
                   </CardContent>
                 </Card>
               )}
+              {tab === 'storage' && <WebDavSettingsCard onNotify={(msg) => setSnack(msg)} />}
 
               {/* TAB 4: Download Endpoints */}
               {tab === 'endpoints' && (

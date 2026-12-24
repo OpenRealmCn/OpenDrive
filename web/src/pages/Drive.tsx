@@ -9,6 +9,7 @@ import type {
 import ArrowDownwardIcon from '@mui/icons-material/ArrowDownward';
 import ArrowUpwardIcon from '@mui/icons-material/ArrowUpward';
 import CampaignOutlinedIcon from '@mui/icons-material/CampaignOutlined';
+import CloudDownloadOutlinedIcon from '@mui/icons-material/CloudDownloadOutlined';
 import CloudUploadOutlinedIcon from '@mui/icons-material/CloudUploadOutlined';
 import CreateNewFolderOutlinedIcon from '@mui/icons-material/CreateNewFolderOutlined';
 import FolderOutlinedIcon from '@mui/icons-material/FolderOutlined';
@@ -48,6 +49,7 @@ import { AppShell, type NavSection } from '../components/AppShell';
 import { FileList, type SortField, type SortOrder } from '../components/FileList';
 import { FilePreviewModal } from '../components/FilePreviewModal';
 import { ShareModal } from '../components/ShareModal';
+import { OfflineDownloadDialog } from '../components/OfflineDownloadDialog';
 import { UploadQueue } from '../components/UploadQueue';
 import { downloadSegmentedWithFailover } from '../download/downloader';
 import { useAppTheme } from '../theme/ThemeContext';
@@ -107,6 +109,8 @@ export function Drive({ onNavigate, onLoggedOut }: Props) {
 
   // Dialog states
   const [createFolderOpen, setCreateFolderOpen] = useState(false);
+  const [offlineOpen, setOfflineOpen] = useState(false);
+  const [offlineActiveCount, setOfflineActiveCount] = useState(0);
   const [newFolderName, setNewFolderName] = useState('');
 
   const [renameTarget, setRenameTarget] = useState<
@@ -665,6 +669,16 @@ export function Drive({ onNavigate, onLoggedOut }: Props) {
                 新建文件夹
               </Button>
 
+              <Button
+                variant="outlined"
+                size="small"
+                startIcon={<CloudDownloadOutlinedIcon />}
+                onClick={() => setOfflineOpen(true)}
+                sx={{ height: 36 }}
+              >
+                {offlineActiveCount > 0 ? `离线下载 (${offlineActiveCount})` : '离线下载'}
+              </Button>
+
               {/* Sort Controls */}
               <Select
                 size="small"
@@ -897,6 +911,18 @@ export function Drive({ onNavigate, onLoggedOut }: Props) {
       {shareFile && <ShareModal file={shareFile} onClose={() => setShareFile(null)} />}
 
       {/* Floating Upload Queue */}
+      <OfflineDownloadDialog
+        open={offlineOpen}
+        onClose={() => setOfflineOpen(false)}
+        currentFolderId={folderId}
+        currentFolderName={
+          (listing?.breadcrumbs?.length ?? 0) > 0 ? listing!.breadcrumbs[listing!.breadcrumbs.length - 1]!.name : '全部文件（根目录）'
+        }
+        defaultDriver={driverChoice}
+        onJobCompleted={() => void loadFolder(folderId, searchQuery)}
+        onActiveCountChange={setOfflineActiveCount}
+      />
+
       <UploadQueue
         tasks={uploadTasks}
         onPause={handlePauseUpload}

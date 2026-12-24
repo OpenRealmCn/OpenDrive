@@ -18,6 +18,8 @@ export interface Env {
   TG_ENABLED: string;
   TG_CHANNEL_ID: string;
   LOCAL_STORAGE?: string;
+  SELFHOST_MODE?: string;
+  OFFLINE_ALLOW_PRIVATE_HOSTS?: string;
 
   // Secrets (injected via `wrangler secret put`)
   ADMIN_PASSWORD_HASH: string;
