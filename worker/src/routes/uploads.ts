@@ -1,0 +1,698 @@
+import {
+  R2_DEFAULT_CHUNK_SIZE,
+  R2_MAX_SIGN_PARTS,
+  R2_SINGLE_UPLOAD_MAX,
+  TG_CHUNK_SIZE,
+  UPLOAD_PRESIGN_TTL_SEC,
+  UPLOAD_SESSION_TTL_MS,
+  type DriverId,
+  type UploadDriverChoice,
+  type UploadInitResponse,
+  type UploadMode,
+  type UploadSessionStatus,
+  type UploadedPartRecord,
+} from '@shared/types';
+import { Hono } from 'hono';
+import {
+  getDriverById,
+  selectUploadDriver,
+  StorageQuotaError,
+} from '../drivers/router';
+import { deleteTelegramMessage, TelegramRateLimitError } from '../drivers/telegram';
+import { isTruthyEnv, type Env } from '../env';
+import { requireAdmin } from '../middleware/auth';
+import { recordQuotaDelta } from '../utils/quota';
+import { jsonError, jsonOk, sanitizeFilename } from '../utils/range';
+
+function isProxyChunkUpload(env: Env, driver: DriverId): boolean {
+  return driver === 'telegram' || (driver === 'r2' && isTruthyEnv(env.LOCAL_STORAGE));
+}
+
+export const uploadRoutes = new Hono<{ Bindings: Env }>();
+uploadRoutes.use('*', requireAdmin);
+
+interface UploadSessionRow {
+  id: string;
+  file_id: string;
+  driver: DriverId;
+  remote_upload_id: string | null;
+  total_size: number;
+  chunk_size: number;
+  chunk_count: number;
+  uploaded_parts: string;
+  expires_at: number;
+  created_at: number;
+}
+
+function parseUploadedParts(raw: string): UploadedPartRecord[] {
+  try {
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? (arr as UploadedPartRecord[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+class ChunkTooLargeError extends Error {
+  constructor() {
+    super(`CHUNK_TOO_LARGE`);
+  }
+}
+
+export async function readBoundedArrayBuffer(
+  stream: ReadableStream<Uint8Array> | null,
+  maxBytes: number
+): Promise<ArrayBuffer> {
+  if (!stream) return new ArrayBuffer(0);
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new ChunkTooLargeError();
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const ch of chunks) {
+    out.set(ch, offset);
+    offset += ch.byteLength;
+  }
+  return out.buffer;
+}
+
+async function sha256HexBuffer(buf: ArrayBuffer): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', buf);
+  const bytes = new Uint8Array(digest);
+  let hex = '';
+  for (let i = 0; i < bytes.length; i++) {
+    hex += bytes[i]!.toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
+uploadRoutes.post('/init', async (c) => {
+  const body = (await c.req.json().catch(() => null)) as {
+    folderId?: string | null;
+    name?: string;
+    size?: number;
+    mime?: string;
+    sha256?: string;
+    driver?: UploadDriverChoice;
+  } | null;
+
+  const rawName = typeof body?.name === 'string' ? body.name.trim() : '';
+  const size = typeof body?.size === 'number' ? body.size : -1;
+  if (!rawName || !Number.isSafeInteger(size) || size <= 0) {
+    return jsonError(c, 'INVALID_INPUT', '请提供有效的文件名和正整数文件大小', 400);
+  }
+
+  const name = sanitizeFilename(rawName);
+  const mime =
+    typeof body?.mime === 'string' && body.mime.trim() !== ''
+      ? body.mime.trim().slice(0, 128)
+      : 'application/octet-stream';
+  const sha256 =
+    typeof body?.sha256 === 'string' && /^[a-fA-F0-9]{64}$/.test(body.sha256)
+      ? body.sha256.toLowerCase()
+      : null;
+  const folderId =
+    typeof body?.folderId === 'string' && body.folderId.trim() !== ''
+      ? body.folderId.trim()
+      : null;
+
+  if (folderId) {
+    const folder = await c.env.DB.prepare(
+      'SELECT id FROM folders WHERE id = ? AND deleted_at IS NULL'
+    )
+      .bind(folderId)
+      .first();
+    if (!folder) {
+      return jsonError(c, 'NOT_FOUND', '目标目录不存在', 404);
+    }
+  }
+
+  const requestedDriver: UploadDriverChoice =
+    body?.driver === 'r2' || body?.driver === 'telegram' ? body.driver : 'auto';
+
+  let driver;
+  try {
+    driver = await selectUploadDriver(c.env, requestedDriver, size);
+  } catch (err) {
+    if (err instanceof StorageQuotaError) {
+      return jsonError(c, err.code, err.message, err.status);
+    }
+    throw err;
+  }
+
+  const fileId = crypto.randomUUID();
+  const sessionId = crypto.randomUUID();
+  const now = Date.now();
+  const expiresAt = now + UPLOAD_SESSION_TTL_MS;
+
+  let mode: UploadMode;
+  let chunkSize: number;
+  let chunkCount: number;
+
+  if (driver.id === 'r2' && !isTruthyEnv(c.env.LOCAL_STORAGE)) {
+    if (size <= R2_SINGLE_UPLOAD_MAX) {
+      mode = 'direct-single';
+      chunkSize = 0;
+      chunkCount = 1;
+    } else {
+      mode = 'direct-multipart';
+      chunkSize = R2_DEFAULT_CHUNK_SIZE;
+      chunkCount = Math.ceil(size / chunkSize);
+    }
+  } else {
+    mode = 'proxy-chunk';
+    chunkSize = TG_CHUNK_SIZE;
+    chunkCount = Math.ceil(size / chunkSize);
+  }
+
+  const initRes = await driver.initUpload({
+    fileId,
+    fileName: name,
+    totalSize: size,
+    mime,
+    chunkSize: chunkSize || size,
+  });
+
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      `INSERT INTO files (id, folder_id, name, size, mime, sha256, driver, storage_key, chunk_size, chunk_count, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'uploading', ?, ?)`
+    ).bind(
+      fileId,
+      folderId,
+      name,
+      size,
+      mime,
+      sha256,
+      driver.id,
+      initRes.storageKey,
+      chunkSize,
+      chunkCount,
+      now,
+      now
+    ),
+    c.env.DB.prepare(
+      `INSERT INTO upload_sessions (id, file_id, driver, remote_upload_id, total_size, chunk_size, chunk_count, uploaded_parts, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, '[]', ?, ?)`
+    ).bind(
+      sessionId,
+      fileId,
+      driver.id,
+      initRes.remoteUploadId ?? null,
+      size,
+      chunkSize,
+      chunkCount,
+      expiresAt,
+      now
+    ),
+  ]);
+
+  await recordQuotaDelta(c.env.DB, {
+    workerRequests: 1,
+    r2ClassA: driver.id === 'r2' ? 1 : 0,
+  }).catch(() => {});
+
+  const resp: UploadInitResponse = {
+    sessionId,
+    fileId,
+    driver: driver.id,
+    mode,
+    chunkSize,
+    chunkCount,
+    directUploadUrl: initRes.directUploadUrl,
+    expiresAt,
+  };
+  return jsonOk(c, resp, 201);
+});
+
+uploadRoutes.get('/:sessionId', async (c) => {
+  const sessionId = c.req.param('sessionId');
+  const session = await c.env.DB.prepare(
+    `SELECT id, file_id, driver, remote_upload_id, total_size, chunk_size, chunk_count, uploaded_parts, expires_at, created_at
+     FROM upload_sessions WHERE id = ?`
+  )
+    .bind(sessionId)
+    .first<UploadSessionRow>();
+
+  if (!session) {
+    return jsonError(c, 'NOT_FOUND', '上传会话不存在或已完成', 404);
+  }
+  if (session.expires_at <= Date.now()) {
+    return jsonError(c, 'SESSION_EXPIRED', '上传会话已过期，请重新上传', 410);
+  }
+
+  const proxyMode = isProxyChunkUpload(c.env, session.driver);
+  let uploadedParts = parseUploadedParts(session.uploaded_parts);
+  if (proxyMode) {
+    const chunks = await c.env.DB.prepare(
+      'SELECT chunk_index, size, remote_id FROM file_chunks WHERE file_id = ? ORDER BY chunk_index ASC'
+    )
+      .bind(session.file_id)
+      .all<{ chunk_index: number; size: number; remote_id: string }>();
+    uploadedParts = (chunks.results ?? []).map((ch) => ({
+      partNumber: ch.chunk_index,
+      remoteId: ch.remote_id,
+      size: ch.size,
+    }));
+  }
+
+  const mode: UploadMode = proxyMode
+    ? 'proxy-chunk'
+    : session.remote_upload_id
+      ? 'direct-multipart'
+      : 'direct-single';
+
+  const status: UploadSessionStatus = {
+    sessionId: session.id,
+    fileId: session.file_id,
+    driver: session.driver,
+    mode,
+    totalSize: session.total_size,
+    chunkSize: session.chunk_size,
+    chunkCount: session.chunk_count,
+    uploadedParts,
+    expiresAt: session.expires_at,
+  };
+  return jsonOk(c, status);
+});
+
+uploadRoutes.post('/:sessionId/sign-parts', async (c) => {
+  const sessionId = c.req.param('sessionId');
+  const session = await c.env.DB.prepare(
+    `SELECT id, file_id, driver, remote_upload_id, total_size, chunk_size, chunk_count, uploaded_parts, expires_at, created_at
+     FROM upload_sessions WHERE id = ?`
+  )
+    .bind(sessionId)
+    .first<UploadSessionRow>();
+
+  if (!session) {
+    return jsonError(c, 'NOT_FOUND', '上传会话不存在', 404);
+  }
+  if (session.expires_at <= Date.now()) {
+    return jsonError(c, 'SESSION_EXPIRED', '上传会话已过期', 410);
+  }
+  if (session.driver !== 'r2' || !session.remote_upload_id) {
+    return jsonError(c, 'INVALID_MODE', '当前上传会话不支持分片预签名', 400);
+  }
+
+  const body = (await c.req.json().catch(() => null)) as { partNumbers?: number[] } | null;
+  const partNumbers = Array.isArray(body?.partNumbers) ? body.partNumbers : [];
+  if (partNumbers.length === 0 || partNumbers.length > R2_MAX_SIGN_PARTS) {
+    return jsonError(
+      c,
+      'INVALID_INPUT',
+      `单次最多签发 ${R2_MAX_SIGN_PARTS} 个分片 URL`,
+      400
+    );
+  }
+  for (const pn of partNumbers) {
+    if (!Number.isInteger(pn) || pn < 1 || pn > session.chunk_count) {
+      return jsonError(c, 'INVALID_INPUT', `分片编号 ${pn} 超出范围 (1..${session.chunk_count})`, 400);
+    }
+  }
+
+  const file = await c.env.DB.prepare('SELECT storage_key FROM files WHERE id = ?')
+    .bind(session.file_id)
+    .first<{ storage_key: string | null }>();
+
+  const driver = getDriverById(c.env, 'r2');
+  const urls = await driver.signUploadParts!({
+    storageKey: file?.storage_key || `files/${session.file_id}`,
+    remoteUploadId: session.remote_upload_id,
+    partNumbers,
+    expiresInSec: UPLOAD_PRESIGN_TTL_SEC,
+  });
+
+  await recordQuotaDelta(c.env.DB, {
+    workerRequests: 1,
+    r2ClassA: partNumbers.length,
+  }).catch(() => {});
+
+  return jsonOk(c, { parts: urls });
+});
+
+uploadRoutes.put('/:sessionId/chunks/:idx', async (c) => {
+  const sessionId = c.req.param('sessionId');
+  const idx = Number(c.req.param('idx'));
+  if (!Number.isInteger(idx) || idx < 0) {
+    return jsonError(c, 'INVALID_INPUT', '无效的分片索引', 400);
+  }
+
+  const session = await c.env.DB.prepare(
+    `SELECT id, file_id, driver, remote_upload_id, total_size, chunk_size, chunk_count, uploaded_parts, expires_at, created_at
+     FROM upload_sessions WHERE id = ?`
+  )
+    .bind(sessionId)
+    .first<UploadSessionRow>();
+
+  if (!session) {
+    return jsonError(c, 'NOT_FOUND', '上传会话不存在', 404);
+  }
+  if (session.expires_at <= Date.now()) {
+    return jsonError(c, 'SESSION_EXPIRED', '上传会话已过期', 410);
+  }
+  if (!isProxyChunkUpload(c.env, session.driver)) {
+    return jsonError(c, 'INVALID_MODE', '当前上传会话不走 Worker 分片代理', 400);
+  }
+  if (idx >= session.chunk_count) {
+    return jsonError(c, 'INVALID_INPUT', `分片索引 ${idx} 超出总片数 ${session.chunk_count}`, 400);
+  }
+
+  // Strictly validate Content-Length <= TG_CHUNK_SIZE before reading body to protect 128MB Worker memory
+  const contentLengthHeader = c.req.header('Content-Length');
+  if (contentLengthHeader) {
+    const cl = Number(contentLengthHeader);
+    if (!Number.isFinite(cl) || cl <= 0 || cl > TG_CHUNK_SIZE) {
+      return jsonError(
+        c,
+        'CHUNK_TOO_LARGE',
+        `单片大小不得超过 19 MiB (${TG_CHUNK_SIZE} 字节)`,
+        413
+      );
+    }
+  }
+
+  let bodyBuf: ArrayBuffer;
+  try {
+    bodyBuf = await readBoundedArrayBuffer(c.req.raw.body, TG_CHUNK_SIZE);
+  } catch (err) {
+    if (err instanceof ChunkTooLargeError) {
+      return jsonError(
+        c,
+        'CHUNK_TOO_LARGE',
+        `单片大小不得超过 19 MiB (${TG_CHUNK_SIZE} 字节)`,
+        413
+      );
+    }
+    throw err;
+  }
+  if (bodyBuf.byteLength <= 0 || bodyBuf.byteLength > TG_CHUNK_SIZE) {
+    return jsonError(
+      c,
+      'CHUNK_TOO_LARGE',
+      `单片大小无效或超过 19 MiB (${TG_CHUNK_SIZE} 字节)`,
+      413
+    );
+  }
+
+  // Optional SHA-256 integrity check
+  const expectedSha = c.req.header('X-Chunk-Sha256')?.trim().toLowerCase() || null;
+  let actualSha: string | null = null;
+  if (expectedSha) {
+    actualSha = await sha256HexBuffer(bodyBuf);
+    if (actualSha !== expectedSha) {
+      return jsonError(c, 'CHECKSUM_MISMATCH', '分片 SHA-256 校验失败，请重传该分片', 400);
+    }
+  }
+
+  const file = await c.env.DB.prepare('SELECT storage_key FROM files WHERE id = ?')
+    .bind(session.file_id)
+    .first<{ storage_key: string | null }>();
+
+  // Check if an older chunk exists for idempotent replacement
+  const prevChunk = await c.env.DB.prepare(
+    'SELECT remote_meta FROM file_chunks WHERE file_id = ? AND chunk_index = ?'
+  )
+    .bind(session.file_id, idx)
+    .first<{ remote_meta: string | null }>();
+
+  const driver = getDriverById(c.env, session.driver);
+  let uploaded: { remoteId: string; remoteMeta?: Record<string, unknown> };
+  try {
+    uploaded = await driver.uploadChunk!({
+      fileId: session.file_id,
+      storageKey:
+        file?.storage_key ||
+        (session.driver === 'telegram' ? c.env.TG_CHANNEL_ID : `files/${session.file_id}`),
+      chunkIndex: idx,
+      body: bodyBuf,
+      size: bodyBuf.byteLength,
+    });
+  } catch (err) {
+    if (err instanceof TelegramRateLimitError) {
+      // Never sleep in Worker: pass through 429 + Retry-After to frontend
+      c.header('Retry-After', String(err.retryAfterSec));
+      return jsonError(
+        c,
+        'TELEGRAM_RATE_LIMITED',
+        `Telegram 触发频控，请在 ${err.retryAfterSec} 秒后重试该分片`,
+        429
+      );
+    }
+    throw err;
+  }
+
+  const now = Date.now();
+  await c.env.DB.prepare(
+    `INSERT OR REPLACE INTO file_chunks (file_id, chunk_index, size, sha256, remote_id, remote_meta, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  )
+    .bind(
+      session.file_id,
+      idx,
+      bodyBuf.byteLength,
+      actualSha ?? expectedSha,
+      uploaded.remoteId,
+      uploaded.remoteMeta ? JSON.stringify(uploaded.remoteMeta) : null,
+      now
+    )
+    .run();
+
+  // Best-effort async delete old Telegram message on idempotent retry
+  if (session.driver === 'telegram' && prevChunk?.remote_meta && c.env.TG_BOT_TOKEN) {
+    try {
+      const prevMeta = JSON.parse(prevChunk.remote_meta) as {
+        message_id?: number;
+        chat_id?: string;
+      };
+      if (prevMeta.chat_id && typeof prevMeta.message_id === 'number') {
+        c.executionCtx.waitUntil(
+          deleteTelegramMessage(c.env.TG_BOT_TOKEN, prevMeta.chat_id, prevMeta.message_id)
+        );
+      }
+    } catch {
+      // Ignore malformed previous metadata
+    }
+  }
+
+  await recordQuotaDelta(c.env.DB, {
+    workerRequests: 1,
+    tgUploads: session.driver === 'telegram' ? 1 : 0,
+    r2ClassA: session.driver === 'r2' ? 1 : 0,
+  }).catch(() => {});
+
+  return jsonOk(c, { chunkIndex: idx, remoteId: uploaded.remoteId, size: bodyBuf.byteLength });
+});
+
+uploadRoutes.post('/:sessionId/complete', async (c) => {
+  const sessionId = c.req.param('sessionId');
+  const session = await c.env.DB.prepare(
+    `SELECT id, file_id, driver, remote_upload_id, total_size, chunk_size, chunk_count, uploaded_parts, expires_at, created_at
+     FROM upload_sessions WHERE id = ?`
+  )
+    .bind(sessionId)
+    .first<UploadSessionRow>();
+
+  if (!session) {
+    return jsonError(c, 'NOT_FOUND', '上传会话不存在', 404);
+  }
+  if (session.expires_at <= Date.now()) {
+    return jsonError(c, 'SESSION_EXPIRED', '上传会话已过期', 410);
+  }
+
+  const file = await c.env.DB.prepare(
+    'SELECT id, folder_id, name, size, mime, sha256, driver, storage_key, chunk_size, chunk_count, created_at FROM files WHERE id = ?'
+  )
+    .bind(session.file_id)
+    .first<{
+      id: string;
+      folder_id: string | null;
+      name: string;
+      size: number;
+      mime: string;
+      sha256: string | null;
+      driver: DriverId;
+      storage_key: string | null;
+      chunk_size: number;
+      chunk_count: number;
+      created_at: number;
+    }>();
+
+  if (!file) {
+    return jsonError(c, 'NOT_FOUND', '关联文件记录不存在', 404);
+  }
+
+  const body = (await c.req.json().catch(() => null)) as {
+    parts?: Array<{ partNumber: number; etag?: string }>;
+  } | null;
+
+  if (isProxyChunkUpload(c.env, session.driver)) {
+    const chunks = await c.env.DB.prepare(
+      'SELECT chunk_index, size FROM file_chunks WHERE file_id = ? ORDER BY chunk_index ASC'
+    )
+      .bind(session.file_id)
+      .all<{ chunk_index: number; size: number }>();
+
+    const rows = chunks.results ?? [];
+    if (rows.length !== session.chunk_count) {
+      return jsonError(
+        c,
+        'INCOMPLETE_UPLOAD',
+        `分片数量不完整：已上传 ${rows.length}/${session.chunk_count}`,
+        400
+      );
+    }
+    let sumSize = 0;
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i]!.chunk_index !== i) {
+        return jsonError(c, 'INCOMPLETE_UPLOAD', `缺少分片 #${i}`, 400);
+      }
+      sumSize += rows[i]!.size;
+    }
+    if (sumSize !== session.total_size) {
+      return jsonError(
+        c,
+        'SIZE_MISMATCH',
+        `分片总大小 (${sumSize}) 与声明大小 (${session.total_size}) 不符`,
+        400
+      );
+    }
+    if (session.driver === 'r2') {
+      const driver = getDriverById(c.env, 'r2');
+      try {
+        await driver.completeUpload({
+          fileId: session.file_id,
+          storageKey: file.storage_key || `files/${session.file_id}`,
+          parts: rows.map((r) => ({ partNumber: r.chunk_index })),
+          expectedSize: session.total_size,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '本地存储合并校验失败';
+        return jsonError(c, 'COMPLETE_FAILED', msg, 400);
+      }
+      await c.env.DB.prepare('DELETE FROM file_chunks WHERE file_id = ?')
+        .bind(session.file_id)
+        .run();
+    }
+  } else if (session.driver === 'r2') {
+    const parts = Array.isArray(body?.parts) ? body.parts : [];
+    if (session.remote_upload_id && parts.length !== session.chunk_count) {
+      return jsonError(
+        c,
+        'INCOMPLETE_UPLOAD',
+        `R2 分片数量不完整：提供 ${parts.length}/${session.chunk_count}`,
+        400
+      );
+    }
+    const driver = getDriverById(c.env, 'r2');
+    try {
+      await driver.completeUpload({
+        fileId: session.file_id,
+        storageKey: file.storage_key || `files/${session.file_id}`,
+        remoteUploadId: session.remote_upload_id ?? undefined,
+        parts,
+        expectedSize: session.total_size,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'R2 合并校验失败';
+      return jsonError(c, 'COMPLETE_FAILED', msg, 400);
+    }
+  }
+
+  const now = Date.now();
+  await c.env.DB.batch([
+    c.env.DB.prepare(`UPDATE files SET status = 'ready', updated_at = ? WHERE id = ?`).bind(
+      now,
+      session.file_id
+    ),
+    c.env.DB.prepare('DELETE FROM upload_sessions WHERE id = ?').bind(session.id),
+  ]);
+
+  await recordQuotaDelta(c.env.DB, {
+    workerRequests: 1,
+    r2ClassA: session.driver === 'r2' ? 1 : 0,
+    r2ClassB: session.driver === 'r2' ? 1 : 0, // head() verification
+  }).catch(() => {});
+
+  return jsonOk(c, {
+    id: file.id,
+    folderId: file.folder_id,
+    name: file.name,
+    size: file.size,
+    mime: file.mime,
+    sha256: file.sha256,
+    driver: file.driver,
+    chunkSize: file.chunk_size,
+    chunkCount: file.chunk_count,
+    status: 'ready' as const,
+    createdAt: file.created_at,
+    updatedAt: now,
+  });
+});
+
+uploadRoutes.delete('/:sessionId', async (c) => {
+  const sessionId = c.req.param('sessionId');
+  const session = await c.env.DB.prepare(
+    `SELECT id, file_id, driver, remote_upload_id FROM upload_sessions WHERE id = ?`
+  )
+    .bind(sessionId)
+    .first<{
+      id: string;
+      file_id: string;
+      driver: DriverId;
+      remote_upload_id: string | null;
+    }>();
+
+  if (!session) {
+    return jsonError(c, 'NOT_FOUND', '上传会话不存在', 404);
+  }
+
+  const file = await c.env.DB.prepare('SELECT storage_key FROM files WHERE id = ?')
+    .bind(session.file_id)
+    .first<{ storage_key: string | null }>();
+  const chunks = await c.env.DB.prepare(
+    'SELECT remote_id, remote_meta FROM file_chunks WHERE file_id = ?'
+  )
+    .bind(session.file_id)
+    .all<{ remote_id: string; remote_meta: string | null }>();
+
+  try {
+    const driver = getDriverById(c.env, session.driver);
+    await driver.abortUpload({
+      storageKey: file?.storage_key || `files/${session.file_id}`,
+      remoteUploadId: session.remote_upload_id ?? undefined,
+      chunks: (chunks.results ?? []).map((ch) => ({
+        remoteId: ch.remote_id,
+        remoteMeta: ch.remote_meta ?? undefined,
+      })),
+    });
+  } catch (err) {
+    console.error('Abort upload remote cleanup failed:', err);
+  }
+
+  await c.env.DB.batch([
+    c.env.DB.prepare('DELETE FROM file_chunks WHERE file_id = ?').bind(session.file_id),
+    c.env.DB.prepare('DELETE FROM upload_sessions WHERE id = ?').bind(session.id),
+    c.env.DB.prepare('DELETE FROM files WHERE id = ? AND status = \'uploading\'').bind(
+      session.file_id
+    ),
+  ]);
+
+  await recordQuotaDelta(c.env.DB, { workerRequests: 1 }).catch(() => {});
+  return jsonOk(c, { aborted: true, sessionId });
+});

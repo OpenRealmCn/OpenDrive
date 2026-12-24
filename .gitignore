@@ -1,0 +1,30 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+**/dist/
+
+# Cloudflare Wrangler
+.wrangler/
+.dev.vars
+
+# Environment & local secrets
+.env
+.env.local
+.env.*.local
+*.local
+admin-password.txt
+
+# Self-hosted SQLite & local storage data
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Test & coverage
+coverage/
+
+# OS & editor
+.DS_Store
+Thumbs.db

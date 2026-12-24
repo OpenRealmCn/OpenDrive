@@ -1,0 +1,31 @@
+name = "opendrive-worker"
+main = "src/index.ts"
+compatibility_date = "2025-02-01"
+compatibility_flags = ["nodejs_compat"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "opendrive-db"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+migrations_dir = "migrations"
+
+[[r2_buckets]]
+binding = "R2_BUCKET"
+bucket_name = "opendrive"
+
+[triggers]
+crons = ["0 */6 * * *"]
+
+[vars]
+APP_ORIGIN = "https://drive.example.com"
+DEFAULT_DL_ORIGIN = "https://dl-cf.example.com"
+R2_DOWNLOAD_MODE = "presigned"
+R2_BUCKET_NAME = "opendrive"
+R2_SOFT_LIMIT_BYTES = "9126805504"
+R2_HARD_LIMIT_BYTES = "10200547328"
+R2_CLASS_A_LIMIT = "800000"
+R2_CLASS_B_LIMIT = "8000000"
+WORKER_DAILY_SOFT_LIMIT = "70000"
+WORKER_DAILY_HARD_LIMIT = "85000"
+TG_ENABLED = "true"
+TG_CHANNEL_ID = ""

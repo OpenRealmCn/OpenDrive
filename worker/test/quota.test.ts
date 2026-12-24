@@ -1,0 +1,135 @@
+import { describe, expect, it } from 'vitest';
+import { decideUploadDriver, StorageQuotaError } from '../src/drivers/router';
+import { evaluateQuotaCircuitBreaker } from '../src/middleware/quotaGuard';
+import { ConcurrencyLimiter, TokenBucketLimiter } from '../src/middleware/rateLimit';
+import { filterAvailableEndpoints } from '../src/utils/quota';
+
+describe('Storage router auto/manual quota rules', () => {
+  const base = {
+    totalSize: 100 * 1024 * 1024, // 100 MiB
+    r2SoftLimitBytes: 8_500_000_000,
+    r2HardLimitBytes: 9_500_000_000,
+    r2ClassALimit: 800_000,
+    r2Configured: true,
+    tgEnabled: true,
+    tgConfigured: true,
+  };
+
+  it('picks r2 when under 8.5 GB soft limit', () => {
+    expect(
+      decideUploadDriver({ ...base, requested: 'auto', r2UsedBytes: 1_000_000_000, r2ClassAMonth: 1000 })
+    ).toBe('r2');
+  });
+
+  it('auto-switches to telegram when exceeding 8.5 GB soft limit', () => {
+    expect(
+      decideUploadDriver({ ...base, requested: 'auto', r2UsedBytes: 8_450_000_000, r2ClassAMonth: 1000 })
+    ).toBe('telegram');
+  });
+
+  it('throws 507 when auto exceeds R2 soft limit and Telegram is not configured', () => {
+    expect(() =>
+      decideUploadDriver({
+        ...base,
+        requested: 'auto',
+        r2UsedBytes: 8_450_000_000,
+        r2ClassAMonth: 1000,
+        tgConfigured: false,
+      })
+    ).toThrow(StorageQuotaError);
+  });
+
+  it('rejects explicit r2 above 9.5 GB hard limit or Class A limit', () => {
+    expect(() =>
+      decideUploadDriver({
+        ...base,
+        requested: 'r2',
+        r2UsedBytes: 9_450_000_000,
+        r2ClassAMonth: 1000,
+      })
+    ).toThrow(StorageQuotaError);
+
+    expect(() =>
+      decideUploadDriver({
+        ...base,
+        requested: 'r2',
+        r2UsedBytes: 1_000_000,
+        r2ClassAMonth: 800_000,
+      })
+    ).toThrow(StorageQuotaError);
+  });
+});
+
+describe('CDN 80% auto-downgrade & Worker circuit breaker', () => {
+  it('skips dl-cn once monthly CDN egress reaches 80% of free quota', () => {
+    const endpoints = [
+      {
+        id: 'dl-cn',
+        name: '国内 CDN',
+        baseUrl: 'https://dl-cn.example.com',
+        enabled: true,
+        priority: 10,
+        monthlyQuotaBytes: 10_000_000_000,
+        isCdn: true,
+      },
+      {
+        id: 'dl-cf',
+        name: 'Cloudflare',
+        baseUrl: 'https://dl-cf.example.com',
+        enabled: true,
+        priority: 100,
+        monthlyQuotaBytes: null,
+        isCdn: false,
+      },
+    ];
+
+    expect(filterAvailableEndpoints(endpoints, 7_900_000_000).map((e) => e.id)).toEqual([
+      'dl-cn',
+      'dl-cf',
+    ]);
+    expect(filterAvailableEndpoints(endpoints, 8_000_000_000).map((e) => e.id)).toEqual(['dl-cf']);
+  });
+
+  it('blocks public requests at 85k Worker daily hard limit while allowing admin', () => {
+    const pub = evaluateQuotaCircuitBreaker({
+      workerRequestsToday: 85_000,
+      softLimit: 70_000,
+      hardLimit: 85_000,
+      isAdmin: false,
+      isWrite: false,
+      isAdminSettingsRoute: false,
+      readOnlyCircuitBreaker: false,
+    });
+    expect(pub.block).toBe(true);
+    expect(pub.status).toBe(503);
+
+    const admin = evaluateQuotaCircuitBreaker({
+      workerRequestsToday: 85_000,
+      softLimit: 70_000,
+      hardLimit: 85_000,
+      isAdmin: true,
+      isWrite: false,
+      isAdminSettingsRoute: false,
+      readOnlyCircuitBreaker: false,
+    });
+    expect(admin.block).toBe(false);
+    expect(admin.softWarning).toBe(true);
+  });
+
+  it('enforces token bucket & per-IP concurrency <= 4', () => {
+    const bucket = new TokenBucketLimiter(2, 1 / 1000);
+    expect(bucket.consume('ip1', 0).allowed).toBe(true);
+    expect(bucket.consume('ip1', 0).allowed).toBe(true);
+    expect(bucket.consume('ip1', 0).allowed).toBe(false);
+    expect(bucket.consume('ip1', 1000).allowed).toBe(true);
+
+    const conc = new ConcurrencyLimiter(4);
+    expect(conc.acquire('ip1')).toBe(true);
+    expect(conc.acquire('ip1')).toBe(true);
+    expect(conc.acquire('ip1')).toBe(true);
+    expect(conc.acquire('ip1')).toBe(true);
+    expect(conc.acquire('ip1')).toBe(false);
+    conc.release('ip1');
+    expect(conc.acquire('ip1')).toBe(true);
+  });
+});

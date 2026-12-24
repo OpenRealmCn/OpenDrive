@@ -1,0 +1,237 @@
+export type DriverId = 'r2' | 'telegram' | 'b2';
+export type UploadDriverChoice = 'auto' | 'r2' | 'telegram';
+export type UploadMode = 'direct-single' | 'direct-multipart' | 'proxy-chunk';
+export type R2DownloadMode = 'presigned' | 'proxy';
+export type FileStatus = 'uploading' | 'ready' | 'deleted';
+
+export type ThemeMode = 'system' | 'light' | 'dark';
+export type ThemePresetId =
+  | 'cloudBlue'
+  | 'indigo'
+  | 'teal'
+  | 'emerald'
+  | 'violet'
+  | 'amber'
+  | 'rose';
+export type FileViewMode = 'list' | 'grid';
+
+export interface SiteConfig {
+  siteTitle: string;
+  siteAnnouncement: string;
+  defaultThemeMode: ThemeMode;
+  defaultThemePreset: ThemePresetId;
+  defaultViewMode: FileViewMode;
+  defaultUploadDriver: UploadDriverChoice;
+  defaultShareExpiryDays: number | null;
+}
+
+export interface TelegramStorageStats {
+  enabled: boolean;
+  configured: boolean;
+  fileCount: number;
+  usedBytes: number;
+  channelIdMasked: string | null;
+}
+
+export interface R2RoutingLimits {
+  softLimitBytes: number;
+  hardLimitBytes: number;
+  maxSoftLimitBytes: number;
+  maxHardLimitBytes: number;
+}
+
+export const R2_SINGLE_UPLOAD_MAX = 10 * 1024 * 1024; // 10 MiB
+export const R2_DEFAULT_CHUNK_SIZE = 10 * 1024 * 1024; // 10 MiB
+export const R2_MIN_PART_SIZE = 5 * 1024 * 1024; // 5 MiB (R2/S3 multipart rule)
+export const R2_MAX_SIGN_PARTS = 20;
+
+export const TG_CHUNK_SIZE = 19 * 1024 * 1024; // 19,922,944 bytes (under Bot API 20 MB getFile limit)
+export const TG_MAX_CHUNKS_PER_REQ = 20; // Worst-case 40 subrequests < 50 Workers limit
+export const TG_SINGLE_REQ_MAX_BYTES = TG_CHUNK_SIZE * TG_MAX_CHUNKS_PER_REQ; // ~380 MiB
+
+export const DOWNLOAD_SIGN_TTL_SEC = 600;
+export const UPLOAD_PRESIGN_TTL_SEC = 900;
+export const UPLOAD_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+export const PUBLIC_SHARE_CACHE_MAX_BYTES = 20 * 1024 * 1024;
+
+export interface ApiSuccess<T> {
+  ok: true;
+  data: T;
+}
+
+export interface ApiError {
+  ok: false;
+  error: {
+    code: string;
+    message: string;
+  };
+}
+
+export type ApiResponse<T> = ApiSuccess<T> | ApiError;
+
+export interface FolderItem {
+  id: string;
+  parentId: string | null;
+  name: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface FileItem {
+  id: string;
+  folderId: string | null;
+  name: string;
+  size: number;
+  mime: string;
+  sha256: string | null;
+  driver: DriverId;
+  chunkSize: number;
+  chunkCount: number;
+  status: FileStatus;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface FolderListResult {
+  folder: FolderItem | null;
+  breadcrumbs: Array<{ id: string; name: string }>;
+  folders: FolderItem[];
+  files: FileItem[];
+  page: number;
+  limit: number;
+  totalFiles: number;
+}
+
+export interface UploadInitRequest {
+  folderId: string | null;
+  name: string;
+  size: number;
+  mime?: string;
+  sha256?: string;
+  driver?: UploadDriverChoice;
+}
+
+export interface UploadInitResponse {
+  sessionId: string;
+  fileId: string;
+  driver: DriverId;
+  mode: UploadMode;
+  chunkSize: number;
+  chunkCount: number;
+  directUploadUrl?: string;
+  expiresAt: number;
+}
+
+export interface UploadedPartRecord {
+  partNumber: number; // 1-based for R2 multipart; 0-based chunkIndex for Telegram
+  etag?: string;
+  remoteId?: string;
+  size?: number;
+}
+
+export interface UploadSessionStatus {
+  sessionId: string;
+  fileId: string;
+  driver: DriverId;
+  mode: UploadMode;
+  totalSize: number;
+  chunkSize: number;
+  chunkCount: number;
+  uploadedParts: UploadedPartRecord[];
+  expiresAt: number;
+}
+
+export interface SignedPartUrl {
+  partNumber: number;
+  url: string;
+}
+
+export interface DownloadUrlResponse {
+  url: string;
+  expiresAt: number;
+  driver: DriverId;
+  mode: 'presigned' | 'proxy';
+  size: number;
+  name: string;
+  mime: string;
+  segmentedRecommended: boolean;
+  maxSingleRequestBytes: number;
+  endpointId?: string;
+}
+
+export interface DownloadEndpoint {
+  id: string;
+  name: string;
+  baseUrl: string;
+  enabled: boolean;
+  priority: number;
+  monthlyQuotaBytes: number | null; // null = unlimited (e.g. dl-cf)
+  isCdn?: boolean;
+}
+
+export interface ShareItem {
+  token: string;
+  fileId: string;
+  fileName?: string;
+  fileSize?: number;
+  hasPassword: boolean;
+  expiresAt: number | null;
+  maxDownloads: number | null;
+  downloadCount: number;
+  createdAt: number;
+  url: string;
+}
+
+export interface PublicShareInfo {
+  token: string;
+  fileName: string;
+  fileSize: number;
+  mime: string;
+  driver: DriverId;
+  hasPassword: boolean;
+  verified: boolean;
+  expired: boolean;
+  exhausted: boolean;
+  expiresAt: number | null;
+  maxDownloads: number | null;
+  downloadCount: number;
+}
+
+export interface QuotaMetric {
+  used: number;
+  softLimit: number;
+  hardLimit: number;
+  percent: number;
+  status: 'ok' | 'soft' | 'hard';
+}
+
+export interface QuotaStatus {
+  dateUtc: string;
+  monthUtc: string;
+  readOnlyCircuitBreaker: boolean;
+  r2DownloadMode: R2DownloadMode;
+  publicShareCacheEnabled: boolean;
+  endpoints: DownloadEndpoint[];
+  metrics: {
+    workerRequestsToday: QuotaMetric;
+    r2StorageBytes: QuotaMetric;
+    r2ClassAMonth: QuotaMetric;
+    r2ClassBMonth: QuotaMetric;
+    d1WritesToday: QuotaMetric;
+    cdnEgressMonth: QuotaMetric;
+  };
+  telegramUploadsMonth: number;
+  siteConfig?: SiteConfig;
+  telegramStats?: TelegramStorageStats;
+  r2RoutingLimits?: R2RoutingLimits;
+}
+
+export interface AdminSettingsPayload {
+  downloadEndpoints?: DownloadEndpoint[];
+  r2DownloadMode?: R2DownloadMode;
+  readOnlyCircuitBreaker?: boolean;
+  publicShareCacheEnabled?: boolean;
+  siteConfig?: Partial<SiteConfig>;
+  r2SoftLimitBytes?: number;
+  r2HardLimitBytes?: number;
+}

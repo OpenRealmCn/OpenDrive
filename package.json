@@ -1,0 +1,20 @@
+{
+  "name": "opendrive",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": [
+    "worker",
+    "web",
+    "selfhost"
+  ],
+  "scripts": {
+    "hash-password": "node scripts/hash-password.mjs",
+    "dev:worker": "npm --workspace=worker run dev",
+    "dev:web": "npm --workspace=web run dev",
+    "dev:selfhost": "npm --workspace=selfhost run dev",
+    "start:selfhost": "npm --workspace=selfhost run start",
+    "typecheck": "npm --workspace=worker run typecheck && npm --workspace=web run typecheck && npm --workspace=selfhost run typecheck",
+    "test": "npm --workspace=worker run test && npm --workspace=web run test && npm --workspace=selfhost run test",
+    "build": "npm --workspace=worker run build && npm --workspace=web run build && npm --workspace=selfhost run build"
+  }
+}

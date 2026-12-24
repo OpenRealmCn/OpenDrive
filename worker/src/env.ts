@@ -1,0 +1,41 @@
+import type { R2DownloadMode } from '@shared/types';
+
+export interface Env {
+  DB: D1Database;
+  R2_BUCKET: R2Bucket;
+
+  // Non-sensitive vars
+  APP_ORIGIN: string;
+  DEFAULT_DL_ORIGIN: string;
+  R2_DOWNLOAD_MODE: R2DownloadMode;
+  R2_BUCKET_NAME: string;
+  R2_SOFT_LIMIT_BYTES: string;
+  R2_HARD_LIMIT_BYTES: string;
+  R2_CLASS_A_LIMIT: string;
+  R2_CLASS_B_LIMIT: string;
+  WORKER_DAILY_SOFT_LIMIT: string;
+  WORKER_DAILY_HARD_LIMIT: string;
+  TG_ENABLED: string;
+  TG_CHANNEL_ID: string;
+  LOCAL_STORAGE?: string;
+
+  // Secrets (injected via `wrangler secret put`)
+  ADMIN_PASSWORD_HASH: string;
+  SESSION_SECRET: string;
+  DOWNLOAD_SIGN_SECRET: string;
+  R2_ACCOUNT_ID?: string;
+  R2_ACCESS_KEY_ID?: string;
+  R2_SECRET_ACCESS_KEY?: string;
+  TG_BOT_TOKEN?: string;
+}
+
+export function parseIntEnv(val: string | undefined, fallback: number): number {
+  if (!val) return fallback;
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
+}
+
+export function isTruthyEnv(val: string | undefined): boolean {
+  if (!val) return false;
+  return val === 'true' || val === '1' || val === 'yes';
+}
