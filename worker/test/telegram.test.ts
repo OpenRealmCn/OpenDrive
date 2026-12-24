@@ -278,3 +278,67 @@ describe('Multi-Bot token pool selection & remote_meta mapping', () => {
     expect(seenUrls.some((u) => u.includes('/bot222:TOK_TWO/deleteMessage'))).toBe(true);
   });
 });
+
+describe('Telegram multi-chunk HTTP Range streaming', () => {
+  it('streams arbitrary byte ranges spanning 3 chunks with exact offsets (including upstream 200 fallback)', async () => {
+    const chunkData = [
+      new TextEncoder().encode('0123456789'), // 0..9
+      new TextEncoder().encode('ABCDEFGHIJ'), // 10..19
+      new TextEncoder().encode('abcdefghij'), // 20..29
+    ];
+
+    const fetchFn: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/getFile?file_id=')) {
+        const fid = new URL(url).searchParams.get('file_id')!;
+        return new Response(JSON.stringify({ ok: true, result: { file_path: `docs/${fid}` } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      const match = url.match(/docs\/chunk_(\d)$/);
+      const idx = Number(match?.[1] ?? 0);
+      const data = chunkData[idx]!;
+      const rangeHeader = new Headers(init?.headers).get('Range');
+      // Chunk 1 simulates upstream returning 200 full body (tests local skipping/slicing)
+      if (idx === 1 || !rangeHeader) {
+        return new Response(data, { status: 200 });
+      }
+      const m = rangeHeader.match(/bytes=(\d+)-(\d+)/);
+      const s = Number(m![1]);
+      const e = Number(m![2]);
+      return new Response(data.subarray(s, e + 1), {
+        status: 206,
+        headers: { 'Content-Range': `bytes ${s}-${e}/${data.byteLength}` },
+      });
+    };
+
+    const driver = new TelegramDriver(
+      { TG_BOT_TOKEN: '111:SECRET', TG_CHANNEL_ID: '-100999' } as Env,
+      { fetchFn }
+    );
+    const chunks = [
+      { chunkIndex: 0, size: 10, remoteId: 'chunk_0' },
+      { chunkIndex: 1, size: 10, remoteId: 'chunk_1' },
+      { chunkIndex: 2, size: 10, remoteId: 'chunk_2' },
+    ];
+
+    // Cross-chunk range: bytes 7..23 -> "789" + "ABCDEFGHIJ" + "abcd"
+    const res1 = await driver.openDownloadStream({
+      file: { id: 'f_range', size: 30, mime: 'video/mp4', storageKey: '-100999' },
+      chunks,
+      range: { start: 7, end: 23 },
+    });
+    expect(res1.actualRange).toEqual({ start: 7, end: 23 });
+    expect(new TextDecoder().decode(await readAllBytes(res1.stream))).toBe('789ABCDEFGHIJabcd');
+
+    // Mid-chunk seek (single chunk 1): bytes 13..17 -> "DEFGH"
+    const res2 = await driver.openDownloadStream({
+      file: { id: 'f_range', size: 30, mime: 'video/mp4', storageKey: '-100999' },
+      chunks,
+      range: { start: 13, end: 17 },
+    });
+    expect(res2.actualRange).toEqual({ start: 13, end: 17 });
+    expect(new TextDecoder().decode(await readAllBytes(res2.stream))).toBe('DEFGH');
+  });
+});

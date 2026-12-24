@@ -33,6 +33,7 @@ export interface UploadConfig {
   autoDowngradeOn429: boolean;
   stepUpSuccessThreshold: number;
   stallTimeoutSec: number;
+  instantUploadEnabled: boolean;
 }
 
 export const DEFAULT_UPLOAD_CONFIG: UploadConfig = {
@@ -43,7 +44,16 @@ export const DEFAULT_UPLOAD_CONFIG: UploadConfig = {
   autoDowngradeOn429: true,
   stepUpSuccessThreshold: 8,
   stallTimeoutSec: 60,
+  instantUploadEnabled: true,
 };
+
+export interface DedupStats {
+  enabled: boolean;
+  logicalBytes: number;
+  physicalBytes: number;
+  savedBytes: number;
+  dedupFileCount: number;
+}
 
 export interface TelegramStorageStats {
   enabled: boolean;
@@ -132,6 +142,21 @@ export interface UploadInitRequest {
   driver?: UploadDriverChoice;
 }
 
+export interface UploadPrecheckRequest {
+  folderId: string | null;
+  name: string;
+  size: number;
+  mime?: string;
+  sha256: string;
+  driver?: UploadDriverChoice;
+}
+
+export interface UploadPrecheckResponse {
+  matched: boolean;
+  instant?: boolean;
+  file?: FileItem;
+}
+
 export interface UploadInitResponse {
   sessionId: string;
   fileId: string;
@@ -141,6 +166,8 @@ export interface UploadInitResponse {
   chunkCount: number;
   directUploadUrl?: string;
   expiresAt: number;
+  instant?: boolean;
+  file?: FileItem;
 }
 
 export interface UploadedPartRecord {
@@ -246,6 +273,7 @@ export interface QuotaStatus {
   uploadConfig?: UploadConfig;
   telegramStats?: TelegramStorageStats;
   r2RoutingLimits?: R2RoutingLimits;
+  dedupStats?: DedupStats;
 }
 
 export interface AdminSettingsPayload {

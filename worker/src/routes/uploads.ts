@@ -8,6 +8,7 @@ import {
   type DriverId,
   type UploadDriverChoice,
   type UploadInitResponse,
+  type UploadPrecheckResponse,
   type UploadMode,
   type UploadSessionStatus,
   type UploadedPartRecord,
@@ -21,7 +22,8 @@ import {
 import { deleteTelegramMessage, parseTelegramBotPool, resolveBotForMeta, TelegramRateLimitError } from '../drivers/telegram';
 import { isTruthyEnv, type Env } from '../env';
 import { requireAdmin } from '../middleware/auth';
-import { recordQuotaDelta } from '../utils/quota';
+import { tryInstantUpload } from '../utils/dedup';
+import { getUploadConfig, recordQuotaDelta } from '../utils/quota';
 import { jsonError, jsonOk, sanitizeFilename } from '../utils/range';
 
 function isProxyChunkUpload(env: Env, driver: DriverId): boolean {
@@ -101,6 +103,81 @@ async function sha256HexBuffer(buf: ArrayBuffer): Promise<string> {
   return hex;
 }
 
+uploadRoutes.post('/precheck', async (c) => {
+  const body = (await c.req.json().catch(() => null)) as {
+    folderId?: string | null;
+    name?: string;
+    size?: number;
+    mime?: string;
+    sha256?: string;
+    driver?: UploadDriverChoice;
+  } | null;
+
+  const rawName = typeof body?.name === 'string' ? body.name.trim() : '';
+  const size = typeof body?.size === 'number' ? body.size : -1;
+  const sha256 =
+    typeof body?.sha256 === 'string' && /^[a-fA-F0-9]{64}$/.test(body.sha256)
+      ? body.sha256.toLowerCase()
+      : null;
+
+  if (!rawName || !Number.isSafeInteger(size) || size <= 0 || !sha256) {
+    return jsonError(c, 'INVALID_INPUT', '请提供有效的文件名、正整数文件大小和 64 位 SHA-256', 400);
+  }
+
+  const uploadConfig = await getUploadConfig(c.env.DB);
+  if (!uploadConfig.instantUploadEnabled) {
+    const resp: UploadPrecheckResponse = { matched: false };
+    return jsonOk(c, resp);
+  }
+
+  const folderId =
+    typeof body?.folderId === 'string' && body.folderId.trim() !== ''
+      ? body.folderId.trim()
+      : null;
+
+  if (folderId) {
+    const folder = await c.env.DB.prepare(
+      'SELECT id FROM folders WHERE id = ? AND deleted_at IS NULL'
+    )
+      .bind(folderId)
+      .first();
+    if (!folder) {
+      return jsonError(c, 'NOT_FOUND', '目标目录不存在', 404);
+    }
+  }
+
+  const name = sanitizeFilename(rawName);
+  const mime =
+    typeof body?.mime === 'string' && body.mime.trim() !== ''
+      ? body.mime.trim().slice(0, 128)
+      : 'application/octet-stream';
+  const requestedDriver: UploadDriverChoice =
+    body?.driver === 'r2' || body?.driver === 'telegram' ? body.driver : 'auto';
+
+  const matchedFile = await tryInstantUpload(c.env, {
+    folderId,
+    name,
+    size,
+    mime,
+    sha256,
+    requestedDriver,
+  });
+
+  await recordQuotaDelta(c.env.DB, { workerRequests: 1 }).catch(() => {});
+
+  if (matchedFile) {
+    const resp: UploadPrecheckResponse = {
+      matched: true,
+      instant: true,
+      file: matchedFile,
+    };
+    return jsonOk(c, resp, 201);
+  }
+
+  const resp: UploadPrecheckResponse = { matched: false };
+  return jsonOk(c, resp);
+});
+
 uploadRoutes.post('/init', async (c) => {
   const body = (await c.req.json().catch(() => null)) as {
     folderId?: string | null;
@@ -144,6 +221,35 @@ uploadRoutes.post('/init', async (c) => {
 
   const requestedDriver: UploadDriverChoice =
     body?.driver === 'r2' || body?.driver === 'telegram' ? body.driver : 'auto';
+
+  if (sha256) {
+    const uploadConfig = await getUploadConfig(c.env.DB);
+    if (uploadConfig.instantUploadEnabled) {
+      const matchedFile = await tryInstantUpload(c.env, {
+        folderId,
+        name,
+        size,
+        mime,
+        sha256,
+        requestedDriver,
+      });
+      if (matchedFile) {
+        await recordQuotaDelta(c.env.DB, { workerRequests: 1 }).catch(() => {});
+        const resp: UploadInitResponse = {
+          sessionId: '',
+          fileId: matchedFile.id,
+          driver: matchedFile.driver,
+          mode: 'direct-single',
+          chunkSize: matchedFile.chunkSize,
+          chunkCount: matchedFile.chunkCount,
+          expiresAt: Date.now(),
+          instant: true,
+          file: matchedFile,
+        };
+        return jsonOk(c, resp, 201);
+      }
+    }
+  }
 
   let driver;
   try {
@@ -545,14 +651,20 @@ uploadRoutes.post('/:sessionId/complete', async (c) => {
 
   const body = (await c.req.json().catch(() => null)) as {
     parts?: Array<{ partNumber: number; etag?: string }>;
+    sha256?: string;
   } | null;
+  const bodySha256 =
+    typeof body?.sha256 === 'string' && /^[a-fA-F0-9]{64}$/.test(body.sha256)
+      ? body.sha256.toLowerCase()
+      : null;
+  let finalSha256 = file.sha256 || bodySha256;
 
   if (isProxyChunkUpload(c.env, session.driver)) {
     const chunks = await c.env.DB.prepare(
-      'SELECT chunk_index, size FROM file_chunks WHERE file_id = ? ORDER BY chunk_index ASC'
+      'SELECT chunk_index, size, sha256 FROM file_chunks WHERE file_id = ? ORDER BY chunk_index ASC'
     )
       .bind(session.file_id)
-      .all<{ chunk_index: number; size: number }>();
+      .all<{ chunk_index: number; size: number; sha256: string | null }>();
 
     const rows = chunks.results ?? [];
     if (rows.length !== session.chunk_count) {
@@ -577,6 +689,12 @@ uploadRoutes.post('/:sessionId/complete', async (c) => {
         `分片总大小 (${sumSize}) 与声明大小 (${session.total_size}) 不符`,
         400
       );
+    }
+    if (rows.length === 1 && rows[0]?.sha256) {
+      if (finalSha256 && finalSha256 !== rows[0].sha256) {
+        return jsonError(c, 'CHECKSUM_MISMATCH', '文件 SHA-256 校验与服务端分片不一致', 400);
+      }
+      finalSha256 = rows[0].sha256;
     }
     if (session.driver === 'r2') {
       const driver = getDriverById(c.env, 'r2');
@@ -622,7 +740,8 @@ uploadRoutes.post('/:sessionId/complete', async (c) => {
 
   const now = Date.now();
   await c.env.DB.batch([
-    c.env.DB.prepare(`UPDATE files SET status = 'ready', updated_at = ? WHERE id = ?`).bind(
+    c.env.DB.prepare(`UPDATE files SET status = 'ready', sha256 = ?, updated_at = ? WHERE id = ?`).bind(
+      finalSha256,
       now,
       session.file_id
     ),
@@ -641,7 +760,7 @@ uploadRoutes.post('/:sessionId/complete', async (c) => {
     name: file.name,
     size: file.size,
     mime: file.mime,
-    sha256: file.sha256,
+    sha256: finalSha256,
     driver: file.driver,
     chunkSize: file.chunk_size,
     chunkCount: file.chunk_count,

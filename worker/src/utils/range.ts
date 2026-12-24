@@ -81,6 +81,72 @@ const HIGH_RISK_INLINE_MIMES = new Set([
   'application/x-shockwave-flash',
 ]);
 
+const HIGH_RISK_INLINE_EXTENSIONS = new Set([
+  '.html',
+  '.htm',
+  '.xhtml',
+  '.shtml',
+  '.svg',
+  '.svgz',
+  '.js',
+  '.mjs',
+  '.cjs',
+  '.xml',
+  '.xsl',
+  '.xslt',
+  '.swf',
+  '.php',
+  '.asp',
+  '.aspx',
+  '.jsp',
+]);
+
+const SAFE_INLINE_EXT_MIME: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.bmp': 'image/bmp',
+  '.ico': 'image/x-icon',
+  '.avif': 'image/avif',
+  '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+  '.ogv': 'video/ogg',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+  '.m4a': 'audio/mp4',
+  '.flac': 'audio/flac',
+  '.aac': 'audio/aac',
+  '.opus': 'audio/opus',
+  '.pdf': 'application/pdf',
+};
+
+export function isHighRiskInlineFilename(rawName: string | null | undefined): boolean {
+  if (!rawName) return false;
+  const lower = rawName.trim().toLowerCase();
+  const dot = lower.lastIndexOf('.');
+  if (dot < 0) return false;
+  return HIGH_RISK_INLINE_EXTENSIONS.has(lower.slice(dot));
+}
+
+export function resolveSafeDownloadMime(rawName: string, storedMime: string | null | undefined): string {
+  const cleaned = (storedMime || '').trim();
+  if (cleaned && cleaned.toLowerCase() !== 'application/octet-stream') {
+    return cleaned;
+  }
+  const lower = rawName.trim().toLowerCase();
+  const dot = lower.lastIndexOf('.');
+  if (dot >= 0) {
+    const inferred = SAFE_INLINE_EXT_MIME[lower.slice(dot)];
+    if (inferred) return inferred;
+  }
+  return cleaned || 'application/octet-stream';
+}
+
 export function isHighRiskInlineMime(mime: string | null | undefined): boolean {
   if (!mime) return true;
   const base = mime.split(';')[0]?.trim().toLowerCase() ?? '';
@@ -111,7 +177,11 @@ export function buildContentDisposition(
 ): string {
   const safeName = sanitizeFilename(rawName);
   const type =
-    requestedDisp === 'inline' && !isHighRiskInlineMime(mime) ? 'inline' : 'attachment';
+    requestedDisp === 'inline' &&
+    !isHighRiskInlineMime(mime) &&
+    !isHighRiskInlineFilename(safeName)
+      ? 'inline'
+      : 'attachment';
   const asciiFallback = safeName
     .replace(/[^\x20-\x7e]/g, '_')
     .replace(/["\\]/g, '_');

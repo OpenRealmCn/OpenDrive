@@ -133,6 +133,45 @@ export class SqliteD1Database {
     }
   }
 
+  applyMigrationsFromDir(migrationsDir: string): string[] {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS _migrations (
+        name TEXT PRIMARY KEY,
+        applied_at INTEGER NOT NULL
+      );
+    `);
+    const entries = fs
+      .readdirSync(migrationsDir)
+      .filter((f) => f.endsWith('.sql'))
+      .sort((a, b) => a.localeCompare(b));
+
+    const appliedRows = this.db.prepare('SELECT name FROM _migrations').all() as Array<{ name: string }>;
+    const appliedSet = new Set(appliedRows.map((r) => r.name));
+    const newlyApplied: string[] = [];
+
+    for (const fileName of entries) {
+      if (appliedSet.has(fileName)) continue;
+      const sql = fs.readFileSync(path.join(migrationsDir, fileName), 'utf8');
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        this.db.exec(sql);
+        this.db
+          .prepare('INSERT INTO _migrations (name, applied_at) VALUES (?, ?)')
+          .run(fileName, Date.now());
+        this.db.exec('COMMIT');
+        newlyApplied.push(fileName);
+      } catch (err) {
+        try {
+          this.db.exec('ROLLBACK');
+        } catch {
+          // Ignore rollback failure
+        }
+        throw err;
+      }
+    }
+    return newlyApplied;
+  }
+
   prepare(query: string): D1PreparedStatement {
     return new SqliteD1PreparedStatement(this.db, query) as unknown as D1PreparedStatement;
   }

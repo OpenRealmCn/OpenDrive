@@ -162,6 +162,7 @@ describe('sanitizeUploadConfig validation & clamping', () => {
       autoDowngradeOn429: false,
       stepUpSuccessThreshold: 30,
       stallTimeoutSec: 15,
+      instantUploadEnabled: true,
     });
   });
 

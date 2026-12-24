@@ -40,17 +40,20 @@ function findExistingPath(candidates: string[]): string | null {
   return null;
 }
 
-function resolveMigrationSql(): string {
-  const found = findExistingPath([
-    process.env.MIGRATION_SQL_PATH || '',
-    path.resolve(__dirname, '../../worker/migrations/0001_init.sql'),
-    path.resolve(__dirname, '../migrations/0001_init.sql'),
-    path.resolve(process.cwd(), 'worker/migrations/0001_init.sql'),
-  ]);
+function resolveMigrationsDir(): string {
+  const explicitSql = process.env.MIGRATION_SQL_PATH?.trim();
+  const candidates = [
+    process.env.MIGRATIONS_DIR || '',
+    explicitSql ? path.dirname(explicitSql) : '',
+    path.resolve(__dirname, '../../worker/migrations'),
+    path.resolve(__dirname, '../migrations'),
+    path.resolve(process.cwd(), 'worker/migrations'),
+  ];
+  const found = findExistingPath(candidates);
   if (!found) {
-    throw new Error('Could not locate worker/migrations/0001_init.sql');
+    throw new Error('Could not locate worker/migrations directory');
   }
-  return fs.readFileSync(found, 'utf8');
+  return found;
 }
 
 function resolveStaticDir(): string | null {
@@ -160,8 +163,9 @@ export async function createSelfHostRuntime(opts?: {
   const dataDir = path.resolve(opts?.dataDir ?? procEnv.DATA_DIR ?? './data');
   fs.mkdirSync(dataDir, { recursive: true });
 
-  const migrationSql = resolveMigrationSql();
-  const sqliteDb = new SqliteD1Database(path.join(dataDir, 'opendrive.db'), migrationSql);
+  const migrationsDir = resolveMigrationsDir();
+  const sqliteDb = new SqliteD1Database(path.join(dataDir, 'opendrive.db'));
+  sqliteDb.applyMigrationsFromDir(migrationsDir);
   const localBucket = new LocalR2Bucket(path.join(dataDir, 'storage'));
   const secrets = await resolveRuntimeSecrets(dataDir, procEnv);
 
