@@ -129,3 +129,26 @@ describe('LocalR2Bucket', () => {
     await expect(bucket.get('../../etc/passwd')).rejects.toThrow();
   });
 });
+
+describe('SqliteD1Database.applyMigrationsFromDir', () => {
+  it('applies all worker/migrations/*.sql in order and is idempotent on re-run', async () => {
+    const dir = makeTempDir();
+    const dbPath = path.join(dir, 'mig.db');
+    const migrationsDir = path.resolve(__dirname, '../../worker/migrations');
+
+    const db = new SqliteD1Database(dbPath);
+    const applied1 = db.applyMigrationsFromDir(migrationsDir);
+    expect(applied1).toContain('0001_init.sql');
+    expect(applied1).toContain('0002_dedup.sql');
+    expect(applied1.indexOf('0001_init.sql')).toBeLessThan(applied1.indexOf('0002_dedup.sql'));
+
+    // Re-running applies nothing new
+    const applied2 = db.applyMigrationsFromDir(migrationsDir);
+    expect(applied2).toEqual([]);
+
+    // Verify content_ref_id column exists on files
+    const cols = await db.asD1().prepare('PRAGMA table_info(files)').all<{ name: string }>();
+    expect(cols.results.some((c) => c.name === 'content_ref_id')).toBe(true);
+    db.close();
+  });
+});

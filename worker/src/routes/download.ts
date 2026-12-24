@@ -22,6 +22,7 @@ import {
   jsonError,
   parseRangeHeader,
   redactSensitiveError,
+  resolveSafeDownloadMime,
   type ByteRange,
 } from '../utils/range';
 
@@ -114,7 +115,7 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', downloadRateLimit, async (c) => {
   }
 
   const file = await c.env.DB.prepare(
-    `SELECT id, name, size, mime, driver, storage_key
+    `SELECT id, name, size, mime, driver, storage_key, content_ref_id
      FROM files WHERE id = ? AND status = 'ready' AND deleted_at IS NULL`
   )
     .bind(fileId)
@@ -125,6 +126,7 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', downloadRateLimit, async (c) => {
       mime: string;
       driver: DriverId;
       storage_key: string | null;
+      content_ref_id: string | null;
     }>();
 
   if (!file) {
@@ -199,9 +201,10 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', downloadRateLimit, async (c) => {
       ? 'public, max-age=3600'
       : 'private, no-store';
 
+  const effectiveMime = resolveSafeDownloadMime(file.name, file.mime);
   const baseHeaders = new Headers({
-    'Content-Type': file.mime || 'application/octet-stream',
-    'Content-Disposition': buildContentDisposition(file.name, disp, file.mime),
+    'Content-Type': effectiveMime,
+    'Content-Disposition': buildContentDisposition(file.name, disp, effectiveMime),
     'Accept-Ranges': 'bytes',
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'no-referrer',
@@ -243,10 +246,11 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', downloadRateLimit, async (c) => {
     }> = [];
 
     if (file.driver === 'telegram') {
+      const chunkOwnerId = file.content_ref_id || file.id;
       const rows = await c.env.DB.prepare(
         'SELECT chunk_index, size, remote_id, remote_meta FROM file_chunks WHERE file_id = ? ORDER BY chunk_index ASC'
       )
-        .bind(file.id)
+        .bind(chunkOwnerId)
         .all<{
           chunk_index: number;
           size: number;

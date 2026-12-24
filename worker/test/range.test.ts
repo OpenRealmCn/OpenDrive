@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildContentDisposition,
+  isHighRiskInlineFilename,
   isHighRiskInlineMime,
   parseRangeHeader,
+  resolveSafeDownloadMime,
   sanitizeFilename,
 } from '../src/utils/range';
 
@@ -78,5 +80,30 @@ describe('filename & MIME safety', () => {
 
     const imgCd = buildContentDisposition('photo.png', 'inline', 'image/png');
     expect(imgCd.startsWith('inline;')).toBe(true);
+  });
+});
+
+describe('preview content-type & filename safety', () => {
+  it('forces attachment for high-risk filenames even when MIME is text/plain or octet-stream', () => {
+    expect(isHighRiskInlineFilename('xss.html')).toBe(true);
+    expect(isHighRiskInlineFilename('vector.SVG')).toBe(true);
+    expect(isHighRiskInlineFilename('app.js')).toBe(true);
+    expect(isHighRiskInlineFilename('feed.xml')).toBe(true);
+    expect(isHighRiskInlineFilename('report.pdf')).toBe(false);
+
+    expect(buildContentDisposition('xss.html', 'inline', 'text/plain')).toMatch(/^attachment;/);
+    expect(buildContentDisposition('vector.svg', 'inline', 'application/octet-stream')).toMatch(/^attachment;/);
+    expect(buildContentDisposition('app.js', 'inline', 'text/plain')).toMatch(/^attachment;/);
+    expect(buildContentDisposition('report.pdf', 'inline', 'application/pdf')).toMatch(/^inline;/);
+    expect(buildContentDisposition('clip.mp4', 'inline', 'video/mp4')).toMatch(/^inline;/);
+  });
+
+  it('infers safe media/PDF MIME for octet-stream without inferring executable types', () => {
+    expect(resolveSafeDownloadMime('doc.pdf', 'application/octet-stream')).toBe('application/pdf');
+    expect(resolveSafeDownloadMime('video.mp4', 'application/octet-stream')).toBe('video/mp4');
+    expect(resolveSafeDownloadMime('pic.png', 'application/octet-stream')).toBe('image/png');
+    expect(resolveSafeDownloadMime('evil.html', 'application/octet-stream')).toBe('application/octet-stream');
+    expect(resolveSafeDownloadMime('evil.svg', 'application/octet-stream')).toBe('application/octet-stream');
+    expect(resolveSafeDownloadMime('pic.png', 'image/png')).toBe('image/png');
   });
 });

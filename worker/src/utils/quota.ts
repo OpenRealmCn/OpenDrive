@@ -14,6 +14,7 @@ import {
   type UploadDriverChoice,
 } from '@shared/types';
 import { parseTelegramBotPool } from '../drivers/telegram';
+import { getDedupStats } from './dedup';
 import type { Env } from '../env';
 import { isTruthyEnv, parseIntEnv } from '../env';
 
@@ -118,6 +119,10 @@ export function sanitizeUploadConfig(
         : base.autoDowngradeOn429,
     stepUpSuccessThreshold: clampInt(raw.stepUpSuccessThreshold, 2, 30, base.stepUpSuccessThreshold),
     stallTimeoutSec: clampInt(raw.stallTimeoutSec, 15, 300, base.stallTimeoutSec),
+    instantUploadEnabled:
+      typeof raw.instantUploadEnabled === 'boolean'
+        ? raw.instantUploadEnabled
+        : base.instantUploadEnabled,
   };
 }
 
@@ -166,11 +171,23 @@ export function maskChannelId(channelId: string | undefined): string | null {
 }
 
 export async function getTelegramStorageStats(env: Env): Promise<TelegramStorageStats> {
-  const row = await env.DB.prepare(
-    `SELECT COUNT(*) AS cnt, COALESCE(SUM(size), 0) AS total
-     FROM files
-     WHERE driver = 'telegram' AND status IN ('uploading', 'ready') AND deleted_at IS NULL`
-  ).first<{ cnt: number; total: number }>();
+  const [countRow, physRow] = await Promise.all([
+    env.DB.prepare(
+      `SELECT COUNT(*) AS cnt
+       FROM files
+       WHERE driver = 'telegram' AND status IN ('uploading', 'ready') AND deleted_at IS NULL`
+    ).first<{ cnt: number }>(),
+    env.DB.prepare(
+      `SELECT COALESCE(SUM(group_size), 0) AS total
+       FROM (
+         SELECT MAX(size) AS group_size
+         FROM files
+         WHERE driver = 'telegram' AND status IN ('uploading', 'ready') AND deleted_at IS NULL
+         GROUP BY COALESCE(content_ref_id, id)
+       )`
+    ).first<{ total: number }>(),
+  ]);
+  const row = { cnt: countRow?.cnt ?? 0, total: physRow?.total ?? 0 };
 
   const botPool = parseTelegramBotPool(env);
   return {
@@ -348,9 +365,13 @@ export async function getTodayWorkerRequests(db: D1Database, now = new Date()): 
 export async function getR2UsedBytes(db: D1Database): Promise<number> {
   const row = await db
     .prepare(
-      `SELECT COALESCE(SUM(size), 0) AS total
-       FROM files
-       WHERE driver = 'r2' AND status IN ('uploading', 'ready') AND deleted_at IS NULL`
+      `SELECT COALESCE(SUM(group_size), 0) AS total
+       FROM (
+         SELECT MAX(size) AS group_size
+         FROM files
+         WHERE driver = 'r2' AND status IN ('uploading', 'ready') AND deleted_at IS NULL
+         GROUP BY COALESCE(content_ref_id, id)
+       )`
     )
     .first<{ total: number }>();
   return Number(row?.total ?? 0);
@@ -438,6 +459,8 @@ export async function buildQuotaStatus(env: Env, now = new Date()): Promise<Quot
     return acc;
   }, 0);
 
+  const dedupStats = await getDedupStats(env.DB, uploadConfig.instantUploadEnabled);
+
   return {
     dateUtc,
     monthUtc,
@@ -470,5 +493,6 @@ export async function buildQuotaStatus(env: Env, now = new Date()): Promise<Quot
     uploadConfig,
     telegramStats,
     r2RoutingLimits,
+    dedupStats,
   };
 }

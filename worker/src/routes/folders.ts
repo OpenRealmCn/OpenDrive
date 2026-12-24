@@ -1,6 +1,6 @@
 import type { FileItem, FolderItem } from '@shared/types';
 import { Hono } from 'hono';
-import { getDriverById } from '../drivers/router';
+import { deleteFileWithRefCount } from '../utils/dedup';
 import type { Env } from '../env';
 import { requireAdmin } from '../middleware/auth';
 import { recordQuotaDelta } from '../utils/quota';
@@ -350,40 +350,13 @@ folderRoutes.delete('/:id', async (c) => {
   // Delete files inside all descendant folders
   for (const fid of folderIds) {
     const filesInFolder = await c.env.DB.prepare(
-      `SELECT id, driver, storage_key FROM files WHERE folder_id = ? AND deleted_at IS NULL`
+      `SELECT id FROM files WHERE folder_id = ? AND deleted_at IS NULL`
     )
       .bind(fid)
-      .all<{ id: string; driver: 'r2' | 'telegram' | 'b2'; storage_key: string | null }>();
+      .all<{ id: string }>();
 
     for (const f of filesInFolder.results ?? []) {
-      const chunks = await c.env.DB.prepare(
-        'SELECT remote_id, remote_meta FROM file_chunks WHERE file_id = ?'
-      )
-        .bind(f.id)
-        .all<{ remote_id: string; remote_meta: string | null }>();
-      try {
-        const driver = getDriverById(c.env, f.driver);
-        await driver.deleteObject({
-          storageKey: f.storage_key || `files/${f.id}`,
-          chunks: (chunks.results ?? []).map((ch) => ({
-            remoteId: ch.remote_id,
-            remoteMeta: ch.remote_meta ?? undefined,
-          })),
-        });
-      } catch {
-        // Best-effort remote delete during cascade
-      }
-      await c.env.DB.prepare('DELETE FROM file_chunks WHERE file_id = ?').bind(f.id).run();
-      await c.env.DB.prepare(
-        `UPDATE shares SET revoked_at = ? WHERE file_id = ? AND revoked_at IS NULL`
-      )
-        .bind(now, f.id)
-        .run();
-      await c.env.DB.prepare(
-        `UPDATE files SET status = 'deleted', deleted_at = ?, updated_at = ? WHERE id = ?`
-      )
-        .bind(now, now, f.id)
-        .run();
+      await deleteFileWithRefCount(c.env, f.id);
     }
 
     await c.env.DB.prepare('UPDATE folders SET deleted_at = ?, updated_at = ? WHERE id = ?')

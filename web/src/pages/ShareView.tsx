@@ -4,6 +4,7 @@ import DarkModeOutlinedIcon from '@mui/icons-material/DarkModeOutlined';
 import DownloadOutlinedIcon from '@mui/icons-material/DownloadOutlined';
 import KeyOutlinedIcon from '@mui/icons-material/KeyOutlined';
 import LightModeOutlinedIcon from '@mui/icons-material/LightModeOutlined';
+import VisibilityOutlinedIcon from '@mui/icons-material/VisibilityOutlined';
 import Alert from '@mui/material/Alert';
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
@@ -23,6 +24,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { api, getProbedEndpoints, type ProbedEndpoint } from '../api/client';
 import { EndpointStatusBar } from '../components/EndpointStatusBar';
 import { FileIcon } from '../components/FileIcon';
+import { FilePreviewModal } from '../components/FilePreviewModal';
 import { downloadSegmentedWithFailover, formatBytes } from '../download/downloader';
 import { useAppTheme } from '../theme/ThemeContext';
 
@@ -45,6 +47,7 @@ export function ShareView({ token }: Props) {
 
   const [downloading, setDownloading] = useState(false);
   const [downloadNote, setDownloadNote] = useState('');
+  const [previewOpen, setPreviewOpen] = useState(false);
 
   const loadInfo = useCallback(async () => {
     setLoading(true);
@@ -256,23 +259,56 @@ export function ShareView({ token }: Props) {
                   {error && <Alert severity="error">{error}</Alert>}
                   {downloadNote && <Alert severity="info">{downloadNote}</Alert>}
 
-                  <Button
-                    variant="contained"
-                    size="large"
-                    fullWidth
-                    startIcon={<DownloadOutlinedIcon />}
-                    disabled={downloading}
-                    onClick={() => void handleDownload()}
-                    sx={{ py: 1.25 }}
-                  >
-                    {downloading ? '准备下载中...' : `下载文件 (${formatBytes(info.fileSize)})`}
-                  </Button>
+                  <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1.25}>
+                    <Button
+                      variant="outlined"
+                      size="large"
+                      fullWidth
+                      startIcon={<VisibilityOutlinedIcon />}
+                      onClick={() => setPreviewOpen(true)}
+                      sx={{ py: 1.25 }}
+                    >
+                      在线预览
+                    </Button>
+                    <Button
+                      variant="contained"
+                      size="large"
+                      fullWidth
+                      startIcon={<DownloadOutlinedIcon />}
+                      disabled={downloading}
+                      onClick={() => void handleDownload()}
+                      sx={{ py: 1.25 }}
+                    >
+                      {downloading ? '准备下载中...' : `下载文件 (${formatBytes(info.fileSize)})`}
+                    </Button>
+                  </Stack>
                 </Stack>
               )}
             </Stack>
           )}
         </CardContent>
       </Card>
+
+      {info && (
+        <FilePreviewModal
+          open={previewOpen}
+          file={{
+            id: info.token,
+            name: info.fileName,
+            size: info.fileSize,
+            mime: info.mime,
+            driver: info.driver,
+          }}
+          resolvePreviewUrl={() =>
+            api.shares.publicDownloadUrl(token, {
+              endpointId: selectedEndpointId || undefined,
+              inline: true,
+            })
+          }
+          onDownload={() => void handleDownload()}
+          onClose={() => setPreviewOpen(false)}
+        />
+      )}
     </Box>
   );
 }

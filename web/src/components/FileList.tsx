@@ -6,6 +6,7 @@ import DriveFileMoveOutlinedIcon from '@mui/icons-material/DriveFileMoveOutlined
 import EditOutlinedIcon from '@mui/icons-material/EditOutlined';
 import MoreVertIcon from '@mui/icons-material/MoreVert';
 import ShareOutlinedIcon from '@mui/icons-material/ShareOutlined';
+import VisibilityOutlinedIcon from '@mui/icons-material/VisibilityOutlined';
 import Box from '@mui/material/Box';
 import Card from '@mui/material/Card';
 import CardActionArea from '@mui/material/CardActionArea';
@@ -44,6 +45,7 @@ interface Props {
   onOpenFolder: (folderId: string) => void;
   onRenameFolder: (folder: FolderItem) => void;
   onDeleteFolder: (folder: FolderItem) => void;
+  onPreviewFile?: (file: FileItem) => void;
   onDownloadFile: (file: FileItem) => void;
   onShareFile: (file: FileItem) => void;
   onRenameFile: (file: FileItem) => void;
@@ -85,6 +87,7 @@ export function FileList({
   onOpenFolder,
   onRenameFolder,
   onDeleteFolder,
+  onPreviewFile,
   onDownloadFile,
   onShareFile,
   onRenameFile,
@@ -213,7 +216,11 @@ export function FileList({
                   <TableRow
                     key={`file-${file.id}`}
                     hover
-                    sx={{ '&:last-child td': { borderBottom: 0 } }}
+                    onClick={() => onPreviewFile?.(file)}
+                    sx={{
+                      cursor: onPreviewFile ? 'pointer' : 'default',
+                      '&:last-child td': { borderBottom: 0 },
+                    }}
                   >
                     <TableCell>
                       <Stack direction="row" spacing={1.5} sx={{ alignItems: 'center' }}>
@@ -249,8 +256,15 @@ export function FileList({
                         {formatTime(file.updatedAt)}
                       </Typography>
                     </TableCell>
-                    <TableCell align="right">
+                    <TableCell align="right" onClick={(e) => e.stopPropagation()}>
                       <Stack direction="row" spacing={0.25} sx={{ justifyContent: 'flex-end' }}>
+                        {onPreviewFile && (
+                          <Tooltip title="在线预览">
+                            <IconButton size="small" onClick={() => onPreviewFile(file)}>
+                              <VisibilityOutlinedIcon fontSize="small" />
+                            </IconButton>
+                          </Tooltip>
+                        )}
                         <Tooltip title={isDownloading ? '下载中...' : '下载'}>
                           <span>
                             <IconButton
@@ -360,7 +374,7 @@ export function FileList({
               >
                 <CardActionArea
                   disabled={isDownloading}
-                  onClick={() => onDownloadFile(file)}
+                  onClick={() => (onPreviewFile ? onPreviewFile(file) : onDownloadFile(file))}
                   sx={{ p: 2 }}
                 >
                   <Stack spacing={1.5} sx={{ textAlign: 'center', pt: 0.5, alignItems: 'center' }}>

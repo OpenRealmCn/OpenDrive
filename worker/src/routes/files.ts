@@ -7,6 +7,7 @@ import {
 import { Hono } from 'hono';
 import { signDownloadParams } from '../crypto/hmac';
 import { getDriverById } from '../drivers/router';
+import { deleteFileWithRefCount } from '../utils/dedup';
 import { isTruthyEnv, type Env } from '../env';
 import { requireAdmin } from '../middleware/auth';
 import {
@@ -105,52 +106,14 @@ fileRoutes.patch('/:id', async (c) => {
 
 fileRoutes.delete('/:id', async (c) => {
   const id = c.req.param('id');
-  const existing = await c.env.DB.prepare(
-    `SELECT id, driver, storage_key FROM files WHERE id = ? AND deleted_at IS NULL`
-  )
-    .bind(id)
-    .first<{ id: string; driver: 'r2' | 'telegram' | 'b2'; storage_key: string | null }>();
-
-  if (!existing) {
+  const result = await deleteFileWithRefCount(c.env, id);
+  if (!result.found) {
     return jsonError(c, 'NOT_FOUND', '文件不存在', 404);
   }
 
-  const chunks = await c.env.DB.prepare(
-    'SELECT remote_id, remote_meta FROM file_chunks WHERE file_id = ?'
-  )
-    .bind(id)
-    .all<{ remote_id: string; remote_meta: string | null }>();
-
-  try {
-    const driver = getDriverById(c.env, existing.driver);
-    await driver.deleteObject({
-      storageKey: existing.storage_key || `files/${id}`,
-      chunks: (chunks.results ?? []).map((ch) => ({
-        remoteId: ch.remote_id,
-        remoteMeta: ch.remote_meta ?? undefined,
-      })),
-    });
-  } catch (err) {
-    console.error('Remote delete failed:', err);
-  }
-
-  const now = Date.now();
-  await c.env.DB.prepare('DELETE FROM file_chunks WHERE file_id = ?').bind(id).run();
-  await c.env.DB.prepare('DELETE FROM upload_sessions WHERE file_id = ?').bind(id).run();
-  await c.env.DB.prepare(
-    'UPDATE shares SET revoked_at = ? WHERE file_id = ? AND revoked_at IS NULL'
-  )
-    .bind(now, id)
-    .run();
-  await c.env.DB.prepare(
-    `UPDATE files SET status = 'deleted', deleted_at = ?, updated_at = ? WHERE id = ?`
-  )
-    .bind(now, now, id)
-    .run();
-
   await recordQuotaDelta(c.env.DB, {
     workerRequests: 1,
-    r2ClassA: existing.driver === 'r2' ? 1 : 0,
+    r2ClassA: result.driver === 'r2' && result.blobDeleted ? 1 : 0,
   }).catch(() => {});
 
   return jsonOk(c, { deleted: true, id });

@@ -14,6 +14,8 @@ import type {
   SignedPartUrl,
   UploadInitRequest,
   UploadInitResponse,
+  UploadPrecheckRequest,
+  UploadPrecheckResponse,
   UploadSessionStatus,
 } from '@shared/types';
 
@@ -124,6 +126,11 @@ export const api = {
       }),
   },
   uploads: {
+    precheck: (payload: UploadPrecheckRequest) =>
+      apiFetch<UploadPrecheckResponse>('/api/uploads/precheck', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
     init: (payload: UploadInitRequest) =>
       apiFetch<UploadInitResponse>('/api/uploads/init', {
         method: 'POST',
@@ -139,10 +146,14 @@ export const api = {
           body: JSON.stringify({ partNumbers }),
         }
       ),
-    complete: (sessionId: string, parts?: Array<{ partNumber: number; etag?: string }>) =>
+    complete: (
+      sessionId: string,
+      parts?: Array<{ partNumber: number; etag?: string }>,
+      sha256?: string
+    ) =>
       apiFetch<FileItem>(`/api/uploads/${encodeURIComponent(sessionId)}/complete`, {
         method: 'POST',
-        body: JSON.stringify({ parts }),
+        body: JSON.stringify({ parts, sha256 }),
       }),
     abort: (sessionId: string) =>
       apiFetch<{ aborted: boolean }>(`/api/uploads/${encodeURIComponent(sessionId)}`, {

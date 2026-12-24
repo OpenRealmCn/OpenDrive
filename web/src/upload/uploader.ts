@@ -7,6 +7,7 @@ import {
   type UploadDriverChoice,
 } from '@shared/types';
 import { API_BASE, api, ApiClientError } from '../api/client';
+import { hashBlobInWorker, hashFileInWorker } from './hasher';
 import {
   computeBackoffMs,
   RateLimitCoordinator,
@@ -21,7 +22,9 @@ export interface UploadTaskState {
   uploadedBytes: number;
   driver: DriverId | UploadDriverChoice;
   sessionId?: string;
-  status: 'pending' | 'uploading' | 'paused' | 'done' | 'error' | 'canceled';
+  status: 'pending' | 'hashing' | 'uploading' | 'paused' | 'done' | 'error' | 'canceled';
+  hashPercent?: number;
+  instant?: boolean;
   message?: string;
   result?: FileItem;
 }
@@ -419,14 +422,80 @@ export async function runFileUpload(opts: {
     }
   }
 
+  let fullFileSha256: string | undefined;
+
   if (!session) {
+    onUpdate({
+      status: 'hashing',
+      hashPercent: 0,
+      message: '正在计算校验值 0%',
+    });
+    fullFileSha256 = await hashFileInWorker(file, {
+      signal,
+      onProgress: (p) => {
+        onUpdate({
+          status: 'hashing',
+          hashPercent: p.percent,
+          message: `正在计算校验值 ${p.percent}%`,
+        });
+      },
+    });
+    if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+
+    // Instant upload precheck when enabled
+    if (cfg.instantUploadEnabled !== false) {
+      onUpdate({
+        status: 'hashing',
+        hashPercent: 100,
+        message: '正在检查秒传...',
+      });
+      try {
+        const pre = await api.uploads.precheck({
+          folderId,
+          name: file.name,
+          size: file.size,
+          mime: file.type || 'application/octet-stream',
+          sha256: fullFileSha256,
+          driver: driverChoice,
+        });
+        if (pre.matched && pre.file) {
+          clearPersistedSession(rKey);
+          onUpdate({
+            driver: pre.file.driver,
+            uploadedBytes: file.size,
+            status: 'done',
+            instant: true,
+            message: '秒传成功',
+            result: pre.file,
+          });
+          return pre.file;
+        }
+      } catch (err) {
+        if (signal.aborted || isAbortError(err)) throw err;
+        // Precheck failure is non-fatal; fall through to normal upload
+      }
+    }
+
     const init = await api.uploads.init({
       folderId,
       name: file.name,
       size: file.size,
       mime: file.type || 'application/octet-stream',
+      sha256: fullFileSha256,
       driver: driverChoice,
     });
+    if (init.instant && init.file) {
+      clearPersistedSession(rKey);
+      onUpdate({
+        driver: init.file.driver,
+        uploadedBytes: file.size,
+        status: 'done',
+        instant: true,
+        message: '秒传成功',
+        result: init.file,
+      });
+      return init.file;
+    }
     directUploadUrl = init.directUploadUrl;
     session = {
       sessionId: init.sessionId,
@@ -493,7 +562,7 @@ export async function runFileUpload(opts: {
       }
     }
     onUpdate({ message: '正在校验上传完整性...' });
-    const doneFile = await api.uploads.complete(session.sessionId, []);
+    const doneFile = await api.uploads.complete(session.sessionId, [], fullFileSha256);
     clearPersistedSession(rKey);
     return doneFile;
   }
@@ -607,7 +676,7 @@ export async function runFileUpload(opts: {
     const partsPayload = Array.from(completedMap.entries())
       .sort((a, b) => a[0] - b[0])
       .map(([partNumber, etag]) => ({ partNumber, etag }));
-    const doneFile = await api.uploads.complete(session.sessionId, partsPayload);
+    const doneFile = await api.uploads.complete(session.sessionId, partsPayload, fullFileSha256);
     clearPersistedSession(rKey);
     return doneFile;
   }
@@ -667,8 +736,17 @@ export async function runFileUpload(opts: {
     prepareChunk: async (idx) => {
       const start = idx * session!.chunkSize;
       const end = Math.min(file.size, start + session!.chunkSize);
-      const buf = await file.slice(start, end).arrayBuffer();
-      const sha256 = await computeSha256Hex(buf);
+      const slice = file.slice(start, end);
+      if (session!.chunkCount === 1 && fullFileSha256) {
+        const buf = await slice.arrayBuffer();
+        return { buf, sha256: fullFileSha256 };
+      }
+      const [buf, sha256] = await Promise.all([
+        slice.arrayBuffer(),
+        hashBlobInWorker(slice, { signal }).catch(() =>
+          slice.arrayBuffer().then((b) => computeSha256Hex(b))
+        ),
+      ]);
       return { buf, sha256 };
     },
     uploadChunk: async (idx, prepared): Promise<ChunkUploadOutcome> => {
@@ -777,7 +855,7 @@ export async function runFileUpload(opts: {
   });
 
   onUpdate({ message: '正在校验分片完整性...' });
-  const doneFile = await api.uploads.complete(session.sessionId);
+  const doneFile = await api.uploads.complete(session.sessionId, undefined, fullFileSha256);
   clearPersistedSession(rKey);
   return doneFile;
 }

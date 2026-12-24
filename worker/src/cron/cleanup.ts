@@ -1,5 +1,6 @@
 import type { DriverId } from '@shared/types';
 import { getDriverById } from '../drivers/router';
+import { countActiveContentReferences, resolveContentOwnerId } from '../utils/dedup';
 import type { Env } from '../env';
 
 export interface CleanupSummary {
@@ -36,32 +37,44 @@ export async function cleanupExpiredUploads(
 
   for (const session of rows) {
     try {
-      const file = await env.DB.prepare('SELECT storage_key FROM files WHERE id = ?')
+      const file = await env.DB.prepare('SELECT id, storage_key, content_ref_id FROM files WHERE id = ?')
         .bind(session.file_id)
-        .first<{ storage_key: string | null }>();
-      const chunks = await env.DB.prepare(
-        'SELECT remote_id, remote_meta FROM file_chunks WHERE file_id = ?'
-      )
-        .bind(session.file_id)
-        .all<{ remote_id: string; remote_meta: string | null }>();
+        .first<{ id: string; storage_key: string | null; content_ref_id: string | null }>();
+      const ownerId = file ? resolveContentOwnerId(file) : session.file_id;
+      const otherRefs = await countActiveContentReferences(env.DB, ownerId, session.file_id);
 
-      const driver = getDriverById(env, session.driver);
-      await driver.abortUpload({
-        storageKey: file?.storage_key || `files/${session.file_id}`,
-        remoteUploadId: session.remote_upload_id ?? undefined,
-        chunks: (chunks.results ?? []).map((ch) => ({
-          remoteId: ch.remote_id,
-          remoteMeta: ch.remote_meta ?? undefined,
-        })),
-      });
+      if (otherRefs === 0) {
+        const chunks = await env.DB.prepare(
+          'SELECT remote_id, remote_meta FROM file_chunks WHERE file_id = ?'
+        )
+          .bind(ownerId)
+          .all<{ remote_id: string; remote_meta: string | null }>();
 
-      await env.DB.batch([
-        env.DB.prepare('DELETE FROM file_chunks WHERE file_id = ?').bind(session.file_id),
-        env.DB.prepare('DELETE FROM upload_sessions WHERE id = ?').bind(session.id),
-        env.DB.prepare(`DELETE FROM files WHERE id = ? AND status = 'uploading'`).bind(
-          session.file_id
-        ),
-      ]);
+        const driver = getDriverById(env, session.driver);
+        await driver.abortUpload({
+          storageKey: file?.storage_key || `files/${ownerId}`,
+          remoteUploadId: session.remote_upload_id ?? undefined,
+          chunks: (chunks.results ?? []).map((ch) => ({
+            remoteId: ch.remote_id,
+            remoteMeta: ch.remote_meta ?? undefined,
+          })),
+        });
+
+        await env.DB.batch([
+          env.DB.prepare('DELETE FROM file_chunks WHERE file_id = ?').bind(ownerId),
+          env.DB.prepare('DELETE FROM upload_sessions WHERE id = ?').bind(session.id),
+          env.DB.prepare(`DELETE FROM files WHERE id = ? AND status = 'uploading'`).bind(
+            session.file_id
+          ),
+        ]);
+      } else {
+        await env.DB.batch([
+          env.DB.prepare('DELETE FROM upload_sessions WHERE id = ?').bind(session.id),
+          env.DB.prepare(`DELETE FROM files WHERE id = ? AND status = 'uploading'`).bind(
+            session.file_id
+          ),
+        ]);
+      }
       cleanedFiles++;
     } catch (err) {
       errors++;
