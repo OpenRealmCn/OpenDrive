@@ -163,6 +163,7 @@ describe('sanitizeUploadConfig validation & clamping', () => {
       stepUpSuccessThreshold: 30,
       stallTimeoutSec: 15,
       instantUploadEnabled: true,
+      fileConcurrency: 2,
     });
   });
 

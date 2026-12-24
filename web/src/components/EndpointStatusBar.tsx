@@ -81,7 +81,8 @@ export function EndpointStatusBar({
             />
             <Typography
               variant="caption"
-              color={selected ? `${latencyColor(selected)}.main` : 'text.secondary'} sx={{ fontWeight: 600 }}
+              color={selected ? `${latencyColor(selected)}.main` : 'text.secondary'}
+              sx={{ fontWeight: 600, display: compact ? { xs: 'none', sm: 'block' } : 'block' }}
             >
               {latencyText}
             </Typography>

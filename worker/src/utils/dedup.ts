@@ -77,6 +77,10 @@ export async function verifyCandidateStorageIntact(
       .first<{ cnt: number; total: number }>();
     const cnt = Number(row?.cnt ?? 0);
     const total = Number(row?.total ?? 0);
+    if (candidate.size === 0) {
+      // Empty Telegram files are stored without chunks
+      return cnt === 0;
+    }
     return cnt > 0 && cnt === candidate.chunk_count && total === candidate.size;
   }
   return Boolean(candidate.storage_key);
@@ -94,7 +98,7 @@ export async function tryInstantUpload(
   }
 ): Promise<FileItem | null> {
   const normalizedSha = input.sha256.trim().toLowerCase();
-  if (!/^[a-f0-9]{64}$/.test(normalizedSha) || !Number.isSafeInteger(input.size) || input.size <= 0) {
+  if (!/^[a-f0-9]{64}$/.test(normalizedSha) || !Number.isSafeInteger(input.size) || input.size < 0) {
     return null;
   }
 

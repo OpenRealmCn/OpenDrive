@@ -216,3 +216,85 @@ export function renderSafeMarkdown(source: string): string {
     FORBID_ATTR: ['style', 'onerror', 'onload', 'onclick', 'onmouseover'],
   });
 }
+
+export interface MarkdownImageBlockResult {
+  html: string;
+  blockedCount: number;
+}
+
+function decodeAttr(v: string): string {
+  return v
+    .replace(/&amp;/gi, '&')
+    .replace(/&#0*58;?/g, ':')
+    .replace(/&#x0*3a;?/gi, ':')
+    .replace(/&colon;/gi, ':');
+}
+
+/**
+ * True when an image URL would load from another origin (http/https/protocol-relative).
+ * Same-origin absolute URLs, root/relative paths, data:image and blob: URLs are allowed.
+ */
+export function isRemoteImageSrc(src: string, origin?: string): boolean {
+  const v = decodeAttr(src).replace(/[\u0000-\u0020]+/g, '');
+  if (!v) return false;
+  if (/^data:image\//i.test(v) || /^blob:/i.test(v)) return false;
+  if (v.startsWith('//')) {
+    if (!origin) return true;
+    try {
+      return new URL('https:' + v).host !== new URL(origin).host;
+    } catch {
+      return true;
+    }
+  }
+  if (/^https?:\/\//i.test(v)) {
+    if (!origin) return true;
+    try {
+      return new URL(v).origin !== new URL(origin).origin;
+    } catch {
+      return true;
+    }
+  }
+  // Any other explicit scheme (e.g. javascript:, data:text) is treated as remote/unsafe
+  if (/^[a-z][a-z0-9+.-]*:/i.test(v)) return !/^data:image\//i.test(v);
+  return false;
+}
+
+function escapeAttr(v: string): string {
+  return v.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+/**
+ * Replaces remote <img> (and remote entries in srcset / <source>) in sanitized Markdown HTML
+ * with an inert placeholder so third-party servers cannot track the viewer.
+ * Pure string transform (no DOM) so it can be unit-tested in Node.
+ */
+export function blockRemoteMarkdownImages(html: string, origin?: string): MarkdownImageBlockResult {
+  let blockedCount = 0;
+  const attrRe = /\s(src|srcset|poster)\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi;
+  const out = html.replace(/<(img|source)\b[^>]*>/gi, (tag) => {
+    let remote = false;
+    let m: RegExpExecArray | null;
+    attrRe.lastIndex = 0;
+    while ((m = attrRe.exec(tag))) {
+      let val = m[2] ?? '';
+      if (val.startsWith('"') || val.startsWith("'")) val = val.slice(1, -1);
+      const candidates = m[1]!.toLowerCase() === 'srcset' ? val.split(',').map((p) => p.trim().split(/\s+/)[0] ?? '') : [val];
+      if (candidates.some((c) => isRemoteImageSrc(c, origin))) remote = true;
+    }
+    if (!remote) return tag;
+    if (/^<source/i.test(tag)) return '';
+    blockedCount++;
+    const altM = /\salt\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/i.exec(tag);
+    let alt = altM ? altM[1] ?? '' : '';
+    if (alt.startsWith('"') || alt.startsWith("'")) alt = alt.slice(1, -1);
+    const label = alt ? '外部图片已阻止：' + alt : '外部图片已阻止';
+    return (
+      '<span class="od-remote-img-blocked" role="img" aria-label="' +
+      escapeAttr(label) +
+      '" style="display:inline-block;padding:2px 8px;border:1px dashed currentColor;border-radius:4px;opacity:.75;font-size:.85em">🖼 ' +
+      escapeHtml(label) +
+      '</span>'
+    );
+  });
+  return { html: out, blockedCount };
+}

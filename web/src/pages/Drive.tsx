@@ -95,6 +95,10 @@ export function Drive({ onNavigate, onLoggedOut }: Props) {
   const abortReasonRef = useRef<Map<string, 'pause' | 'cancel'>>(new Map());
   const uploadSessionRef = useRef<Map<string, string>>(new Map());
   const uploadMetaRef = useRef<Map<string, PendingUploadMeta>>(new Map());
+  // File-level upload queue: at most fileConcurrency files run at once; the rest wait as 'pending'.
+  const fileQueueRef = useRef<string[]>([]);
+  const activeFilesRef = useRef<Set<string>>(new Set());
+  const pumpQueueRef = useRef<() => void>(() => {});
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [isDragging, setIsDragging] = useState(false);
@@ -197,6 +201,20 @@ export function Drive({ onNavigate, onLoggedOut }: Props) {
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
   }, [hasActiveUploads]);
 
+  const enqueueQueued = (localId: string) => {
+    if (!fileQueueRef.current.includes(localId) && !activeFilesRef.current.has(localId)) {
+      fileQueueRef.current.push(localId);
+    }
+    setUploadTasks((prev) =>
+      prev.map((t) =>
+        t.localId === localId && t.status !== 'uploading' && t.status !== 'hashing'
+          ? { ...t, status: 'pending', message: '排队中，等待空闲上传通道...' }
+          : t
+      )
+    );
+    pumpQueueRef.current();
+  };
+
   const startSingleUpload = useCallback(
     (localId: string, file: File, targetFolderId: string | null, driver: UploadDriverChoice) => {
       const controller = new AbortController();
@@ -288,19 +306,55 @@ export function Drive({ onNavigate, onLoggedOut }: Props) {
         })
         .finally(() => {
           abortControllersRef.current.delete(localId);
+          activeFilesRef.current.delete(localId);
+          pumpQueueRef.current();
         });
     },
     [folderId, searchQuery, uploadConfig, loadFolder, loadQuota]
   );
 
+  const startSingleUploadRef = useRef(startSingleUpload);
+  startSingleUploadRef.current = startSingleUpload;
+
+  const pumpFileQueue = () => {
+    const raw = uploadConfig?.fileConcurrency;
+    const limit =
+      typeof raw === 'number' && Number.isFinite(raw) ? Math.max(1, Math.min(6, Math.floor(raw))) : 2;
+    while (activeFilesRef.current.size < limit && fileQueueRef.current.length > 0) {
+      const localId = fileQueueRef.current.shift()!;
+      const meta = uploadMetaRef.current.get(localId);
+      if (!meta || activeFilesRef.current.has(localId)) continue;
+      activeFilesRef.current.add(localId);
+      startSingleUploadRef.current(localId, meta.file, meta.folderId, meta.driver);
+    }
+  };
+  pumpQueueRef.current = pumpFileQueue;
+
+  useEffect(() => {
+    pumpQueueRef.current();
+  }, [uploadConfig?.fileConcurrency]);
+
   const enqueueFiles = useCallback(
     (fileList: FileList | File[]) => {
       const files = Array.from(fileList);
       if (files.length === 0) return;
+      const queued: UploadTaskState[] = [];
       for (const file of files) {
         const localId = `up_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-        startSingleUpload(localId, file, folderId, driverChoice);
+        uploadMetaRef.current.set(localId, { file, folderId, driver: driverChoice });
+        queued.push({
+          localId,
+          fileName: file.name,
+          totalSize: file.size,
+          uploadedBytes: 0,
+          driver: driverChoice,
+          status: 'pending',
+          message: '排队中，等待空闲上传通道...',
+        });
+        fileQueueRef.current.push(localId);
       }
+      setUploadTasks((prev) => [...prev, ...queued]);
+      pumpQueueRef.current();
     },
     [folderId, driverChoice, startSingleUpload]
   );
@@ -311,6 +365,7 @@ export function Drive({ onNavigate, onLoggedOut }: Props) {
     if (ctrl) {
       ctrl.abort();
     } else {
+      fileQueueRef.current = fileQueueRef.current.filter((id) => id !== localId);
       setUploadTasks((prev) =>
         prev.map((t) =>
           t.localId === localId
@@ -322,13 +377,13 @@ export function Drive({ onNavigate, onLoggedOut }: Props) {
   };
 
   const handleResumeUpload = (localId: string) => {
-    const meta = uploadMetaRef.current.get(localId);
-    if (meta) {
-      startSingleUpload(localId, meta.file, meta.folderId, meta.driver);
+    if (uploadMetaRef.current.has(localId)) {
+      enqueueQueued(localId);
     }
   };
 
   const handleCancelUpload = (localId: string) => {
+    fileQueueRef.current = fileQueueRef.current.filter((id) => id !== localId);
     abortReasonRef.current.set(localId, 'cancel');
     const ctrl = abortControllersRef.current.get(localId);
     if (ctrl) ctrl.abort();
@@ -357,9 +412,8 @@ export function Drive({ onNavigate, onLoggedOut }: Props) {
   };
 
   const handleRetryUpload = (localId: string) => {
-    const meta = uploadMetaRef.current.get(localId);
-    if (meta) {
-      startSingleUpload(localId, meta.file, meta.folderId, meta.driver);
+    if (uploadMetaRef.current.has(localId)) {
+      enqueueQueued(localId);
     }
   };
 

@@ -123,6 +123,12 @@ export function sanitizeUploadConfig(
       typeof raw.instantUploadEnabled === 'boolean'
         ? raw.instantUploadEnabled
         : base.instantUploadEnabled,
+    fileConcurrency: clampInt(
+      raw.fileConcurrency,
+      1,
+      6,
+      base.fileConcurrency ?? DEFAULT_UPLOAD_CONFIG.fileConcurrency
+    ),
   };
 }
 

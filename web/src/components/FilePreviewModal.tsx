@@ -35,6 +35,7 @@ import {
   detectCodeLanguage,
   detectPreviewKind,
   highlightCodeToHtml,
+  blockRemoteMarkdownImages,
   renderSafeMarkdown,
   TEXT_PREVIEW_MAX_BYTES,
 } from '../utils/preview';
@@ -80,6 +81,7 @@ export function FilePreviewModal({
   const [zoom, setZoom] = useState(1);
   const [mdMode, setMdMode] = useState<'rendered' | 'source'>('rendered');
   const [copied, setCopied] = useState(false);
+  const [allowRemoteImages, setAllowRemoteImages] = useState(false);
   const resolvePreviewUrlRef = useRef(resolvePreviewUrl);
   resolvePreviewUrlRef.current = resolvePreviewUrl;
 
@@ -193,10 +195,18 @@ export function FilePreviewModal({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [open, goPrev, goNext, kind]);
 
-  const renderedMarkdownHtml = useMemo(() => {
-    if (kind !== 'markdown' || textContent === null) return '';
-    return renderSafeMarkdown(textContent);
-  }, [kind, textContent]);
+  const markdownRender = useMemo(() => {
+    if (kind !== 'markdown' || textContent === null) return { html: '', blockedCount: 0 };
+    const safe = renderSafeMarkdown(textContent);
+    if (allowRemoteImages) return { html: safe, blockedCount: 0 };
+    const origin = typeof window !== 'undefined' ? window.location.origin : undefined;
+    return blockRemoteMarkdownImages(safe, origin);
+  }, [kind, textContent, allowRemoteImages]);
+  const renderedMarkdownHtml = markdownRender.html;
+
+  useEffect(() => {
+    setAllowRemoteImages(false);
+  }, [file?.id, open]);
 
   const highlightedCodeHtml = useMemo(() => {
     if ((kind !== 'code' && kind !== 'markdown') || textContent === null) return '';
@@ -235,7 +245,14 @@ export function FilePreviewModal({
       }}
     >
       <DialogTitle sx={{ py: 1.25, px: 2, borderBottom: 1, borderColor: 'divider' }}>
-        <Stack direction="row" spacing={1} sx={{ alignItems: 'center', justifyContent: 'space-between' }}>
+        <Stack
+          direction={{ xs: 'column', sm: 'row' }}
+          spacing={1}
+          sx={{
+            alignItems: { xs: 'stretch', sm: 'center' },
+            justifyContent: 'space-between',
+          }}
+        >
           <Stack direction="row" spacing={1.25} sx={{ alignItems: 'center', minWidth: 0, flex: 1 }}>
             <FileIcon name={file.name} mime={file.mime} size="sm" />
             <Box sx={{ minWidth: 0 }}>
@@ -263,7 +280,18 @@ export function FilePreviewModal({
             </Box>
           </Stack>
 
-          <Stack direction="row" spacing={0.5} sx={{ alignItems: 'center', flexShrink: 0 }}>
+          <Stack
+            direction="row"
+            spacing={0.5}
+            useFlexGap
+            sx={{
+              alignItems: 'center',
+              flexShrink: 0,
+              flexWrap: 'wrap',
+              justifyContent: { xs: 'flex-end', sm: 'flex-start' },
+              maxWidth: '100%',
+            }}
+          >
             {kind === 'image' && (
               <>
                 <Tooltip title="缩小 (-)">
@@ -301,12 +329,12 @@ export function FilePreviewModal({
                 onChange={(_, v) => v && setMdMode(v)}
                 sx={{ mr: 0.5 }}
               >
-                <ToggleButton value="rendered" sx={{ py: 0.35, px: 1, fontSize: '0.75rem' }}>
-                  <VisibilityOutlinedIcon sx={{ fontSize: 16, mr: 0.5 }} />
+                <ToggleButton value="rendered" sx={{ py: 0.35, px: 1, fontSize: '0.75rem', whiteSpace: 'nowrap' }}>
+                  <VisibilityOutlinedIcon sx={{ fontSize: 16, mr: 0.5, display: { xs: 'none', sm: 'inline-block' } }} />
                   预览
                 </ToggleButton>
-                <ToggleButton value="source" sx={{ py: 0.35, px: 1, fontSize: '0.75rem' }}>
-                  <CodeIcon sx={{ fontSize: 16, mr: 0.5 }} />
+                <ToggleButton value="source" sx={{ py: 0.35, px: 1, fontSize: '0.75rem', whiteSpace: 'nowrap' }}>
+                  <CodeIcon sx={{ fontSize: 16, mr: 0.5, display: { xs: 'none', sm: 'inline-block' } }} />
                   源码
                 </ToggleButton>
               </ToggleButtonGroup>
@@ -532,6 +560,22 @@ export function FilePreviewModal({
             )}
 
             {kind === 'markdown' && mdMode === 'rendered' ? (
+              <>
+              {markdownRender.blockedCount > 0 && (
+                <Alert
+                  severity="info"
+                  icon={false}
+                  data-testid="md-remote-images-banner"
+                  sx={{ borderRadius: 0, py: 0.25, alignItems: 'center', flexWrap: 'wrap' }}
+                  action={
+                    <Button size="small" color="inherit" onClick={() => setAllowRemoteImages(true)}>
+                      加载外部图片
+                    </Button>
+                  }
+                >
+                  已阻止 {markdownRender.blockedCount} 张外部图片（防止第三方追踪）
+                </Alert>
+              )}
               <Box
                 sx={{
                   flex: 1,
@@ -585,6 +629,7 @@ export function FilePreviewModal({
                 }}
                 dangerouslySetInnerHTML={{ __html: renderedMarkdownHtml }}
               />
+              </>
             ) : (
               <Box
                 sx={{

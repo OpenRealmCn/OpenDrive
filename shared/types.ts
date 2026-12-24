@@ -34,6 +34,8 @@ export interface UploadConfig {
   stepUpSuccessThreshold: number;
   stallTimeoutSec: number;
   instantUploadEnabled: boolean;
+  /** Max number of files uploaded simultaneously (file-level queue). */
+  fileConcurrency: number;
 }
 
 export const DEFAULT_UPLOAD_CONFIG: UploadConfig = {
@@ -45,6 +47,7 @@ export const DEFAULT_UPLOAD_CONFIG: UploadConfig = {
   stepUpSuccessThreshold: 8,
   stallTimeoutSec: 60,
   instantUploadEnabled: true,
+  fileConcurrency: 2,
 };
 
 export interface DedupStats {

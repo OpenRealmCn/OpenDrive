@@ -361,7 +361,7 @@ export function AppShell({
               </Typography>
             )}
 
-            <Box sx={{ flex: 1 }} />
+            <Box sx={{ flex: 1, display: onSearchChange !== undefined ? { xs: 'none', sm: 'block' } : 'block' }} />
 
             {/* Download Endpoint Selector */}
             {endpoints && onSelectEndpoint && onReprobeEndpoints && (

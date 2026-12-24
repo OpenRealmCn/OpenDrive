@@ -18,7 +18,13 @@ import {
   getMonthlyQuota,
   recordQuotaDelta,
 } from '../utils/quota';
-import { jsonError, jsonOk, sanitizeFilename } from '../utils/range';
+import {
+  isHighRiskInlineFilename,
+  isHighRiskInlineMime,
+  jsonError,
+  jsonOk,
+  sanitizeFilename,
+} from '../utils/range';
 
 export const fileRoutes = new Hono<{ Bindings: Env }>();
 fileRoutes.use('*', requireAdmin);
@@ -142,7 +148,11 @@ export async function issueDownloadUrlForFile(
   const nowSec = Math.floor(Date.now() / 1000);
   const exp = nowSec + DOWNLOAD_SIGN_TTL_SEC;
 
-  if (file.driver === 'r2' && !isTruthyEnv(env.LOCAL_STORAGE)) {
+  const highRisk =
+    isHighRiskInlineFilename(file.name) ||
+    isHighRiskInlineMime(file.mime) && Boolean(file.mime);
+
+  if (file.driver === 'r2' && !isTruthyEnv(env.LOCAL_STORAGE) && !highRisk) {
     const r2Mode = await getEffectiveR2DownloadMode(env);
     if (r2Mode === 'presigned') {
       const driver = getDriverById(env, 'r2');

@@ -382,6 +382,40 @@ function putChunkWithProgress(
   });
 }
 
+/**
+ * Runs a control-plane API call (precheck / init / status / sign-parts / complete) and
+ * transparently retries HTTP 429 responses, honouring Retry-After, instead of failing the task.
+ */
+async function withRateLimitRetry<T>(
+  fn: () => Promise<T>,
+  signal: AbortSignal,
+  onUpdate: (patch: Partial<UploadTaskState>) => void,
+  label: string,
+  maxAttempts = 12
+): Promise<T> {
+  let attempt = 0;
+  while (true) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (signal.aborted) throw err;
+      if (!(err instanceof ApiClientError) || err.status !== 429 || attempt >= maxAttempts) {
+        throw err;
+      }
+      attempt++;
+      const retryAfter =
+        err.retryAfterSec && Number.isFinite(err.retryAfterSec) && err.retryAfterSec > 0
+          ? err.retryAfterSec
+          : Math.min(60, 2 * attempt);
+      const waitMs = Math.min(120_000, retryAfter * 1000 + Math.floor(Math.random() * 400));
+      onUpdate({
+        message: `请求频率受限，${Math.ceil(waitMs / 1000)}s 后自动重试${label}（${attempt}/${maxAttempts}）...`,
+      });
+      await sleep(waitMs, signal);
+    }
+  }
+}
+
 export async function runFileUpload(opts: {
   file: File;
   folderId: string | null;
@@ -406,7 +440,13 @@ export async function runFileUpload(opts: {
   // Try resuming an existing session from server
   if (session) {
     try {
-      const serverStatus = await api.uploads.status(session.sessionId);
+      const sid = session.sessionId;
+        const serverStatus = await withRateLimitRetry(
+          () => api.uploads.status(sid),
+          signal,
+          onUpdate,
+          '恢复会话'
+        );
       if (serverStatus.mode === 'proxy-chunk') {
         uploadedChunkIndices = new Set(serverStatus.uploadedParts.map((p) => p.partNumber));
       }
@@ -450,14 +490,20 @@ export async function runFileUpload(opts: {
         message: '正在检查秒传...',
       });
       try {
-        const pre = await api.uploads.precheck({
+        const pre = await withRateLimitRetry(
+          () =>
+            api.uploads.precheck({
           folderId,
           name: file.name,
           size: file.size,
           mime: file.type || 'application/octet-stream',
-          sha256: fullFileSha256,
+          sha256: fullFileSha256!,
           driver: driverChoice,
-        });
+            }),
+          signal,
+          onUpdate,
+          '秒传检查'
+        );
         if (pre.matched && pre.file) {
           clearPersistedSession(rKey);
           onUpdate({
@@ -476,14 +522,20 @@ export async function runFileUpload(opts: {
       }
     }
 
-    const init = await api.uploads.init({
+    const init = await withRateLimitRetry(
+      () =>
+        api.uploads.init({
       folderId,
       name: file.name,
       size: file.size,
       mime: file.type || 'application/octet-stream',
-      sha256: fullFileSha256,
+      sha256: fullFileSha256!,
       driver: driverChoice,
-    });
+        }),
+      signal,
+      onUpdate,
+      '初始化上传'
+    );
     if (init.instant && init.file) {
       clearPersistedSession(rKey);
       onUpdate({
@@ -562,7 +614,13 @@ export async function runFileUpload(opts: {
       }
     }
     onUpdate({ message: '正在校验上传完整性...' });
-    const doneFile = await api.uploads.complete(session.sessionId, [], fullFileSha256);
+    const sid1 = session.sessionId;
+    const doneFile = await withRateLimitRetry(
+      () => api.uploads.complete(sid1, [], fullFileSha256),
+      signal,
+      onUpdate,
+      '完成校验'
+    );
     clearPersistedSession(rKey);
     return doneFile;
   }
@@ -597,7 +655,13 @@ export async function runFileUpload(opts: {
         await waitForBrowserOnline(signal);
       }
       const batch = pendingParts.slice(i, i + R2_MAX_SIGN_PARTS);
-      const { parts: signedUrls } = await api.uploads.signParts(session.sessionId, batch);
+      const sidS = session.sessionId;
+      const { parts: signedUrls } = await withRateLimitRetry(
+        () => api.uploads.signParts(sidS, batch),
+        signal,
+        onUpdate,
+        '获取分片签名'
+      );
 
       // Upload batch with concurrency 3
       const queue = signedUrls.slice();
@@ -676,7 +740,13 @@ export async function runFileUpload(opts: {
     const partsPayload = Array.from(completedMap.entries())
       .sort((a, b) => a[0] - b[0])
       .map(([partNumber, etag]) => ({ partNumber, etag }));
-    const doneFile = await api.uploads.complete(session.sessionId, partsPayload, fullFileSha256);
+    const sidM = session.sessionId;
+    const doneFile = await withRateLimitRetry(
+      () => api.uploads.complete(sidM, partsPayload, fullFileSha256),
+      signal,
+      onUpdate,
+      '完成校验'
+    );
     clearPersistedSession(rKey);
     return doneFile;
   }
@@ -855,7 +925,13 @@ export async function runFileUpload(opts: {
   });
 
   onUpdate({ message: '正在校验分片完整性...' });
-  const doneFile = await api.uploads.complete(session.sessionId, undefined, fullFileSha256);
+  const sid2 = session.sessionId;
+  const doneFile = await withRateLimitRetry(
+    () => api.uploads.complete(sid2, undefined, fullFileSha256),
+    signal,
+    onUpdate,
+    '完成校验'
+  );
   clearPersistedSession(rKey);
   return doneFile;
 }

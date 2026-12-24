@@ -43,7 +43,10 @@ export function UploadQueue({
   onRetryAllFailed,
   onClearDone,
 }: Props) {
-  const [collapsed, setCollapsed] = useState(false);
+  // On phones the expanded queue covers most of the screen, so start minimized as a compact bar.
+  const [collapsed, setCollapsed] = useState(
+    () => typeof window !== 'undefined' && window.matchMedia('(max-width: 599.95px)').matches
+  );
 
   if (tasks.length === 0) return null;
 
@@ -130,7 +133,7 @@ export function UploadQueue({
 
       <Collapse in={!collapsed}>
         <Divider />
-        <Box sx={{ maxHeight: 340, overflowY: 'auto' }}>
+        <Box sx={{ maxHeight: { xs: '45vh', sm: 340 }, overflowY: 'auto' }}>
           {tasks.map((task, idx) => {
             const pct =
               task.totalSize > 0

@@ -73,6 +73,17 @@ function AppContent() {
     };
   }, [route.kind]);
 
+  useEffect(() => {
+    // Already signed in but landed on /login: go straight to the drive (or ?next=).
+    if (authState !== 'authed' || route.kind === 'share') return;
+    if (window.location.pathname.replace(/\/+$/, '') !== '/login') return;
+    const next = new URLSearchParams(window.location.search).get('next');
+    const target =
+      next && next.startsWith('/') && !next.startsWith('//') && !next.startsWith('/\\') ? next : '/';
+    window.history.replaceState({}, '', target);
+    setRoute(parseLocation());
+  }, [authState, route.kind]);
+
   if (route.kind === 'share') {
     return <ShareView token={route.token} />;
   }
@@ -94,7 +105,22 @@ function AppContent() {
   }
 
   if (authState === 'guest') {
-    return <Login onSuccess={() => setAuthState('authed')} />;
+    return (
+      <Login
+        onSuccess={() => {
+          // Visiting /login directly keeps that path in the address bar; after a successful
+          // login move to the requested page (?next=/...) or the drive root.
+          if (window.location.pathname.replace(/\/+$/, '') === '/login') {
+            const next = new URLSearchParams(window.location.search).get('next');
+            const target =
+              next && next.startsWith('/') && !next.startsWith('//') && !next.startsWith('/\\') ? next : '/';
+            window.history.replaceState({}, '', target);
+            setRoute(parseLocation());
+          }
+          setAuthState('authed');
+        }}
+      />
+    );
   }
 
   if (route.kind === 'admin') {

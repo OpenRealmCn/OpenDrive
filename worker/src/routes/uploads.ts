@@ -121,8 +121,8 @@ uploadRoutes.post('/precheck', async (c) => {
       ? body.sha256.toLowerCase()
       : null;
 
-  if (!rawName || !Number.isSafeInteger(size) || size <= 0 || !sha256) {
-    return jsonError(c, 'INVALID_INPUT', '请提供有效的文件名、正整数文件大小和 64 位 SHA-256', 400);
+  if (!rawName || !Number.isSafeInteger(size) || size < 0 || !sha256) {
+    return jsonError(c, 'INVALID_INPUT', '请提供有效的文件名、非负整数文件大小和 64 位 SHA-256', 400);
   }
 
   const uploadConfig = await getUploadConfig(c.env.DB);
@@ -192,8 +192,8 @@ uploadRoutes.post('/init', async (c) => {
 
   const rawName = typeof body?.name === 'string' ? body.name.trim() : '';
   const size = typeof body?.size === 'number' ? body.size : -1;
-  if (!rawName || !Number.isSafeInteger(size) || size <= 0) {
-    return jsonError(c, 'INVALID_INPUT', '请提供有效的文件名和正整数文件大小', 400);
+  if (!rawName || !Number.isSafeInteger(size) || size < 0) {
+    return jsonError(c, 'INVALID_INPUT', '请提供有效的文件名和非负整数文件大小（允许 0 字节空文件）', 400);
   }
 
   const name = sanitizeFilename(rawName);
@@ -286,7 +286,7 @@ uploadRoutes.post('/init', async (c) => {
   } else {
     mode = 'proxy-chunk';
     chunkSize = TG_CHUNK_SIZE;
-    chunkCount = Math.ceil(size / chunkSize);
+    chunkCount = size === 0 ? 0 : Math.ceil(size / chunkSize);
   }
 
   const initRes = await driver.initUpload({
@@ -718,6 +718,16 @@ uploadRoutes.post('/:sessionId/complete', async (c) => {
     }
   } else if (session.driver === 'r2') {
     const parts = Array.isArray(body?.parts) ? body.parts : [];
+    if (session.total_size === 0 && !session.remote_upload_id && c.env.R2_BUCKET) {
+      // 0-byte file: make sure an empty object exists even if the client skipped the direct PUT
+      const key = file.storage_key || `files/${session.file_id}`;
+      const head = await c.env.R2_BUCKET.head(key);
+      if (!head) {
+        await c.env.R2_BUCKET.put(key, new Uint8Array(0), {
+          httpMetadata: { contentType: file.mime || 'application/octet-stream' },
+        });
+      }
+    }
     if (session.remote_upload_id && parts.length !== session.chunk_count) {
       return jsonError(
         c,
@@ -739,6 +749,11 @@ uploadRoutes.post('/:sessionId/complete', async (c) => {
       const msg = err instanceof Error ? err.message : 'R2 合并校验失败';
       return jsonError(c, 'COMPLETE_FAILED', msg, 400);
     }
+  }
+
+  if (session.total_size === 0 && !finalSha256) {
+    // SHA-256 of the empty byte string
+    finalSha256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
   }
 
   const now = Date.now();

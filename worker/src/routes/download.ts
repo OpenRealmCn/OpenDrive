@@ -10,6 +10,7 @@ import { getDriverById } from '../drivers/router';
 import type { Env } from '../env';
 import { parseIntEnv } from '../env';
 import { getClientIp } from '../middleware/auth';
+import { isFolderWithinShareRoot } from './shares';
 import { downloadConcurrency, downloadRateLimit } from '../middleware/rateLimit';
 import {
   getConfiguredEndpoints,
@@ -115,12 +116,13 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', downloadRateLimit, async (c) => {
   }
 
   const file = await c.env.DB.prepare(
-    `SELECT id, name, size, mime, driver, storage_key, content_ref_id
+    `SELECT id, folder_id, name, size, mime, driver, storage_key, content_ref_id
      FROM files WHERE id = ? AND status = 'ready' AND deleted_at IS NULL`
   )
     .bind(fileId)
     .first<{
       id: string;
+      folder_id: string | null;
       name: string;
       size: number;
       mime: string;
@@ -137,21 +139,34 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', downloadRateLimit, async (c) => {
   let isPublicUnprotectedShare = false;
   if (shareToken) {
     const share = await c.env.DB.prepare(
-      `SELECT token, file_id, password_hash, expires_at, revoked_at
+      `SELECT token, file_id, folder_id, target_type, password_hash, expires_at, revoked_at
        FROM shares WHERE token = ?`
     )
       .bind(shareToken)
       .first<{
         token: string;
-        file_id: string;
+        file_id: string | null;
+        folder_id: string | null;
+        target_type: string | null;
         password_hash: string | null;
         expires_at: number | null;
         revoked_at: number | null;
       }>();
 
+    let targetMatches = false;
+    if (share) {
+      if (share.target_type === 'folder') {
+        // Folder share: the file must live inside the shared folder tree
+        targetMatches =
+          Boolean(share.folder_id && file.folder_id) &&
+          (await isFolderWithinShareRoot(c.env.DB, share.folder_id!, file.folder_id!));
+      } else {
+        targetMatches = share.file_id === file.id;
+      }
+    }
     if (
       !share ||
-      share.file_id !== file.id ||
+      !targetMatches ||
       share.revoked_at !== null ||
       (share.expires_at !== null && share.expires_at <= Date.now())
     ) {
@@ -211,6 +226,13 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', downloadRateLimit, async (c) => {
     'Cache-Control': cacheControl,
   });
 
+  // 0-byte files have no stored object/chunks to stream: return an empty 200 body directly
+  if (file.size === 0 && c.req.method !== 'HEAD') {
+    baseHeaders.set('Content-Length', '0');
+    await recordQuotaDelta(c.env.DB, { workerRequests: 1 }).catch(() => {});
+    return new Response(new Uint8Array(0), { status: 200, headers: baseHeaders });
+  }
+
   // HEAD request: return metadata headers without opening upstream stream, still count worker_requests
   if (c.req.method === 'HEAD') {
     const headQuotaTask = recordQuotaDelta(c.env.DB, { workerRequests: 1 }).catch(() => {});
@@ -219,7 +241,7 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', downloadRateLimit, async (c) => {
     } catch {
       await headQuotaTask;
     }
-    const length = requestedRange.end - requestedRange.start + 1;
+    const length = file.size === 0 ? 0 : requestedRange.end - requestedRange.start + 1;
     baseHeaders.set('Content-Length', String(length));
     if (rangeRes.kind === 'valid') {
       baseHeaders.set(

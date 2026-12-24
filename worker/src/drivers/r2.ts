@@ -146,6 +146,11 @@ export class R2Driver implements StorageDriver {
       const sorted = input.parts.slice().sort((a, b) => a.partNumber - b.partNumber);
       const partKeys = sorted.map((p) => `${input.storageKey}.part.${p.partNumber}`);
       if (partKeys.length === 0) {
+        if (input.expectedSize === 0) {
+          // 0-byte file: store an empty object
+          await this.env.R2_BUCKET.put(input.storageKey, new Uint8Array(0));
+          return { verifiedSize: 0 };
+        }
         throw new Error('No uploaded chunks found for local storage');
       }
       const bucket = this.env.R2_BUCKET;

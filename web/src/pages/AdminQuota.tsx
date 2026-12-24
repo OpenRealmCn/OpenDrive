@@ -958,6 +958,20 @@ export function AdminQuota({ initialTab = 'overview', onNavigate, onLoggedOut }:
                             helperText="自托管本地磁盘分片并发（1–8，默认 4）"
                           />
                           <TextField
+                            label="同时上传文件数"
+                            type="number"
+                            size="small"
+                            value={uploadForm.fileConcurrency ?? 2}
+                            onChange={(e) =>
+                              setUploadForm((prev) => ({
+                                ...prev,
+                                fileConcurrency: Math.max(1, Math.min(6, Number(e.target.value) || 2)),
+                              }))
+                            }
+                            slotProps={{ htmlInput: { min: 1, max: 6, step: 1 } }}
+                            helperText="一次选择多个文件时同时上传的文件数（1–6，默认 2，其余排队）"
+                          />
+                          <TextField
                             label="单片最大重试次数"
                             type="number"
                             size="small"

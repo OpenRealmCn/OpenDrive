@@ -48,6 +48,22 @@ import { FileIcon } from '../components/FileIcon';
 import { FilePreviewModal, type PreviewFileTarget } from '../components/FilePreviewModal';
 import { downloadSegmentedWithFailover, formatBytes } from '../download/downloader';
 import { useAppTheme } from '../theme/ThemeContext';
+import { detectPreviewKind } from '../utils/preview';
+
+const NAME_CLAMP_SX = {
+  display: '-webkit-box',
+  WebkitLineClamp: 2,
+  WebkitBoxOrient: 'vertical',
+  overflow: 'hidden',
+  textOverflow: 'ellipsis',
+  overflowWrap: 'anywhere',
+  wordBreak: 'break-word',
+  minWidth: 0,
+} as const;
+
+function isPreviewable(name: string, mime?: string | null): boolean {
+  return detectPreviewKind(name, mime) !== 'unsupported';
+}
 
 export interface SharePreviewTarget {
   id: string;
@@ -312,7 +328,7 @@ export function ShareView({ token, onPreview }: Props) {
                     <FileIcon mime={info.mime} name={info.fileName} size="lg" />
                   )}
                   <Box sx={{ minWidth: 0 }}>
-                    <Typography variant="h6" sx={{ fontWeight: 700,  wordBreak: 'break-all' }}>
+                    <Typography variant="h6" title={info.fileName} sx={{ fontWeight: 700, ...NAME_CLAMP_SX }}>
                       {info.fileName}
                     </Typography>
                     <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap',  mt: 0.5 }}>
@@ -511,15 +527,15 @@ export function ShareView({ token, onPreview }: Props) {
                     </Paper>
                   ) : viewMode === 'list' ? (
                     <TableContainer component={Paper} variant="outlined" sx={{ borderRadius: 2 }}>
-                      <Table size="small">
+                      <Table size="small" sx={{ tableLayout: 'fixed', width: '100%' }}>
                         <TableHead>
                           <TableRow>
                             <TableCell>名称</TableCell>
-                            <TableCell width={110}>大小</TableCell>
+                            <TableCell sx={{ width: { xs: 72, sm: 110 }, display: { xs: 'none', sm: 'table-cell' } }}>大小</TableCell>
                             <TableCell width={150} sx={{ display: { xs: 'none', sm: 'table-cell' } }}>
                               修改时间
                             </TableCell>
-                            <TableCell width={120} align="right">
+                            <TableCell align="right" sx={{ width: { xs: 84, sm: 120 } }}>
                               操作
                             </TableCell>
                           </TableRow>
@@ -540,14 +556,14 @@ export function ShareView({ token, onPreview }: Props) {
                                 }}
                               >
                                 <TableCell>
-                                  <Stack direction="row" spacing={1.25} sx={{ alignItems: 'center' }}>
-                                    <FolderOutlinedIcon color="warning" fontSize="small" />
-                                    <Typography variant="body2" sx={{ fontWeight: 500 }}>
+                                  <Stack direction="row" spacing={1.25} sx={{ alignItems: 'center', minWidth: 0 }}>
+                                    <FolderOutlinedIcon color="warning" fontSize="small" sx={{ flexShrink: 0 }} />
+                                    <Typography variant="body2" title={folder.name} sx={{ fontWeight: 500, ...NAME_CLAMP_SX }}>
                                       {folder.name}
                                     </Typography>
                                   </Stack>
                                 </TableCell>
-                                <TableCell>
+                                <TableCell sx={{ display: { xs: 'none', sm: 'table-cell' } }}>
                                   <Typography variant="caption" color="text.secondary">
                                     文件夹
                                   </Typography>
@@ -568,14 +584,41 @@ export function ShareView({ token, onPreview }: Props) {
                           {browseData.files.map((file: FileItem) => (
                             <TableRow key={file.id} hover>
                               <TableCell>
-                                <Stack direction="row" spacing={1.25} sx={{ alignItems: 'center' }}>
-                                  <FileIcon mime={file.mime} name={file.name} size="sm" />
-                                  <Typography variant="body2" sx={{ wordBreak: 'break-all' }}>
+                                <Stack direction="row" spacing={1.25} sx={{ alignItems: 'center', minWidth: 0 }}>
+                                  <Box sx={{ flexShrink: 0, display: 'flex' }}>
+                                    <FileIcon mime={file.mime} name={file.name} size="sm" />
+                                  </Box>
+                                  <Typography
+                                    variant="body2"
+                                    title={file.name}
+                                    data-testid="share-file-name"
+                                    role={isPreviewable(file.name, file.mime) ? 'button' : undefined}
+                                    tabIndex={isPreviewable(file.name, file.mime) ? 0 : undefined}
+                                    onClick={() => {
+                                      if (isPreviewable(file.name, file.mime)) {
+                                        triggerPreview({ id: file.id, name: file.name, size: file.size, mime: file.mime });
+                                      }
+                                    }}
+                                    onKeyDown={(e) => {
+                                      if ((e.key === 'Enter' || e.key === ' ') && isPreviewable(file.name, file.mime)) {
+                                        e.preventDefault();
+                                        triggerPreview({ id: file.id, name: file.name, size: file.size, mime: file.mime });
+                                      }
+                                    }}
+                                    sx={{
+                                      ...NAME_CLAMP_SX,
+                                      flex: 1,
+                                      cursor: isPreviewable(file.name, file.mime) ? 'pointer' : 'default',
+                                      '&:hover': isPreviewable(file.name, file.mime)
+                                        ? { color: 'primary.main', textDecoration: 'underline' }
+                                        : undefined,
+                                    }}
+                                  >
                                     {file.name}
                                   </Typography>
                                 </Stack>
                               </TableCell>
-                              <TableCell>
+                              <TableCell sx={{ display: { xs: 'none', sm: 'table-cell' } }}>
                                 <Typography variant="caption" color="text.secondary">
                                   {formatBytes(file.size)}
                                 </Typography>
@@ -645,7 +688,7 @@ export function ShareView({ token, onPreview }: Props) {
                           ? `${browseData.folder.path}/${folder.name}`
                           : folder.name;
                         return (
-                          <Card key={folder.id} variant="outlined" sx={{ borderRadius: 2 }}>
+                          <Card key={folder.id} variant="outlined" sx={{ borderRadius: 2, minWidth: 0 }}>
                             <CardActionArea
                               sx={{ p: 2, textAlign: 'center' }}
                               onClick={() => {
@@ -654,7 +697,7 @@ export function ShareView({ token, onPreview }: Props) {
                               }}
                             >
                               <FolderOutlinedIcon color="warning" sx={{ fontSize: 38, mb: 0.5 }} />
-                              <Typography variant="body2" noWrap sx={{ fontWeight: 500 }}>
+                              <Typography variant="body2" title={folder.name} sx={{ fontWeight: 500, width: '100%', ...NAME_CLAMP_SX, textAlign: 'center' }}>
                                 {folder.name}
                               </Typography>
                             </CardActionArea>
@@ -662,10 +705,36 @@ export function ShareView({ token, onPreview }: Props) {
                         );
                       })}
                       {browseData.files.map((file) => (
-                        <Card key={file.id} variant="outlined" sx={{ borderRadius: 2, p: 1.5 }}>
-                          <Stack spacing={1} sx={{ alignItems: 'center' }}>
+                        <Card key={file.id} variant="outlined" sx={{ borderRadius: 2, p: 1.5, minWidth: 0 }}>
+                          <Stack spacing={1} sx={{ alignItems: 'center', minWidth: 0, width: '100%' }}>
                             <FileIcon mime={file.mime} name={file.name} size="md" />
-                            <Typography variant="body2" noWrap sx={{ maxWidth: '100%' }}>
+                            <Typography
+                              variant="body2"
+                              title={file.name}
+                              data-testid="share-file-name"
+                              role={isPreviewable(file.name, file.mime) ? 'button' : undefined}
+                              tabIndex={isPreviewable(file.name, file.mime) ? 0 : undefined}
+                              onClick={() => {
+                                if (isPreviewable(file.name, file.mime)) {
+                                  triggerPreview({ id: file.id, name: file.name, size: file.size, mime: file.mime });
+                                }
+                              }}
+                              onKeyDown={(e) => {
+                                if ((e.key === 'Enter' || e.key === ' ') && isPreviewable(file.name, file.mime)) {
+                                  e.preventDefault();
+                                  triggerPreview({ id: file.id, name: file.name, size: file.size, mime: file.mime });
+                                }
+                              }}
+                              sx={{
+                                ...NAME_CLAMP_SX,
+                                width: '100%',
+                                textAlign: 'center',
+                                cursor: isPreviewable(file.name, file.mime) ? 'pointer' : 'default',
+                                '&:hover': isPreviewable(file.name, file.mime)
+                                  ? { color: 'primary.main', textDecoration: 'underline' }
+                                  : undefined,
+                              }}
+                            >
                               {file.name}
                             </Typography>
                             <Typography variant="caption" color="text.secondary">

@@ -2,7 +2,7 @@ import type { MiddlewareHandler } from 'hono';
 import type { Env } from '../env';
 import { getSetting, setSetting } from '../utils/quota';
 import { jsonError } from '../utils/range';
-import { getClientIp } from './auth';
+import { getClientIp, verifyAdminCookie } from './auth';
 
 interface BucketState {
   tokens: number;
@@ -76,9 +76,26 @@ const apiLimiter = new TokenBucketLimiter(60, 60 / 60_000);
 const downloadLimiter = new TokenBucketLimiter(30, 30 / 60_000);
 export const downloadConcurrency = new ConcurrencyLimiter(4);
 
+// Authenticated admin control-plane requests (bulk uploads issue several requests per
+// file: precheck + init + sign-parts/chunks + complete) get a much larger bucket so that
+// uploading 12+ files at once is not throttled. Anonymous traffic keeps the 60 req/min limit.
+export const ADMIN_API_RATE_LIMIT_PER_MIN = 600;
+const adminApiLimiter = new TokenBucketLimiter(
+  ADMIN_API_RATE_LIMIT_PER_MIN,
+  ADMIN_API_RATE_LIMIT_PER_MIN / 60_000
+);
+
 export const apiRateLimit: MiddlewareHandler<{ Bindings: Env }> = async (c, next) => {
   const ip = getClientIp(c);
-  const res = apiLimiter.consume(`api:${ip}`);
+  let isAdmin = false;
+  try {
+    isAdmin = await verifyAdminCookie(c);
+  } catch {
+    isAdmin = false;
+  }
+  const res = isAdmin
+    ? adminApiLimiter.consume(`admin:${ip}`)
+    : apiLimiter.consume(`api:${ip}`);
   if (!res.allowed) {
     c.header('Retry-After', String(res.retryAfterSec));
     return jsonError(c, 'RATE_LIMITED', '请求过于频繁，请稍后再试', 429);

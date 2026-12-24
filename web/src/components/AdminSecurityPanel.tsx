@@ -290,7 +290,59 @@ export function AdminSecurityPanel({ onNotify }: Props) {
 
             <Divider />
 
-            <TableContainer component={Paper} variant="outlined" sx={{ borderRadius: 1.5 }}>
+            {/* Mobile: stacked list instead of a wide table whose headers wrap */}
+            <Stack spacing={1} sx={{ display: { xs: 'flex', sm: 'none' } }} data-testid="passkey-mobile-list">
+              {!status || status.passkeys.length === 0 ? (
+                <Paper variant="outlined" sx={{ borderRadius: 1.5, py: 3, textAlign: 'center' }}>
+                  <Typography variant="body2" color="text.secondary">
+                    尚未绑定 Passkey，点击上方按钮添加
+                  </Typography>
+                </Paper>
+              ) : (
+                status.passkeys.map((pk) => (
+                  <Paper key={pk.id} variant="outlined" sx={{ borderRadius: 1.5, p: 1.25 }}>
+                    <Stack direction="row" spacing={1} sx={{ alignItems: 'center', minWidth: 0 }}>
+                      <Box sx={{ flex: 1, minWidth: 0 }}>
+                        <Typography variant="body2" sx={{ fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={pk.name}>
+                          {pk.name}
+                        </Typography>
+                        <Stack direction="row" spacing={0.75} useFlexGap sx={{ alignItems: 'center', flexWrap: 'wrap', mt: 0.5 }}>
+                          <Chip
+                            size="small"
+                            label={pk.backedUp ? '云同步密钥' : pk.deviceType || '单设备'}
+                            variant="outlined"
+                          />
+                        </Stack>
+                        <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 0.5 }}>
+                          创建：{new Date(pk.createdAt).toLocaleString()}
+                        </Typography>
+                        <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
+                          最近使用：{pk.lastUsedAt ? new Date(pk.lastUsedAt).toLocaleString() : '从未使用'}
+                        </Typography>
+                      </Box>
+                      <Tooltip title="重命名">
+                        <IconButton
+                          size="small"
+                          onClick={() => {
+                            setRenameTarget(pk);
+                            setRenameValue(pk.name);
+                          }}
+                        >
+                          <EditOutlinedIcon fontSize="small" />
+                        </IconButton>
+                      </Tooltip>
+                      <Tooltip title="删除">
+                        <IconButton size="small" color="error" onClick={() => handleDeletePasskey(pk)}>
+                          <DeleteOutlineIcon fontSize="small" />
+                        </IconButton>
+                      </Tooltip>
+                    </Stack>
+                  </Paper>
+                ))
+              )}
+            </Stack>
+
+            <TableContainer component={Paper} variant="outlined" sx={{ borderRadius: 1.5, display: { xs: 'none', sm: 'block' } }}>
               <Table size="small">
                 <TableHead>
                   <TableRow>
