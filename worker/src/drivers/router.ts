@@ -3,7 +3,7 @@ import type { Env } from '../env';
 import { isTruthyEnv, parseIntEnv } from '../env';
 import { getEffectiveR2Limits, getMonthlyQuota, getR2UsedBytes } from '../utils/quota';
 import { R2Driver } from './r2';
-import { TelegramDriver } from './telegram';
+import { parseTelegramBotPool, TelegramDriver } from './telegram';
 import type { StorageDriver } from './types';
 
 export class StorageQuotaError extends Error {
@@ -98,7 +98,7 @@ export function isR2Configured(env: Env): boolean {
 }
 
 export function isTelegramConfigured(env: Env): boolean {
-  return Boolean(env.TG_BOT_TOKEN?.trim() && env.TG_CHANNEL_ID?.trim());
+  return parseTelegramBotPool(env).length > 0 && Boolean(env.TG_CHANNEL_ID?.trim());
 }
 
 export function getDriverById(env: Env, id: DriverId): StorageDriver {

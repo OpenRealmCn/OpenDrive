@@ -4,6 +4,7 @@ import { evaluateQuotaCircuitBreaker } from '../src/middleware/quotaGuard';
 import { ConcurrencyLimiter, TokenBucketLimiter } from '../src/middleware/rateLimit';
 import { filterAvailableEndpoints } from '../src/utils/quota';
 
+
 describe('Storage router auto/manual quota rules', () => {
   const base = {
     totalSize: 100 * 1024 * 1024, // 100 MiB
@@ -131,5 +132,45 @@ describe('CDN 80% auto-downgrade & Worker circuit breaker', () => {
     expect(conc.acquire('ip1')).toBe(false);
     conc.release('ip1');
     expect(conc.acquire('ip1')).toBe(true);
+  });
+});
+
+import { sanitizeUploadConfig } from '../src/utils/quota';
+import { DEFAULT_UPLOAD_CONFIG } from '@shared/types';
+
+describe('sanitizeUploadConfig validation & clamping', () => {
+  it('returns defaults when input is null/undefined', () => {
+    expect(sanitizeUploadConfig(null)).toEqual(DEFAULT_UPLOAD_CONFIG);
+    expect(sanitizeUploadConfig(undefined)).toEqual(DEFAULT_UPLOAD_CONFIG);
+  });
+
+  it('clamps out-of-range values to safe bounds', () => {
+    const res = sanitizeUploadConfig({
+      telegramConcurrency: 99,
+      proxyConcurrency: 0,
+      maxRetries: -5,
+      retryBaseDelayMs: 50,
+      autoDowngradeOn429: false,
+      stepUpSuccessThreshold: 999,
+      stallTimeoutSec: 5,
+    });
+    expect(res).toEqual({
+      telegramConcurrency: 6,
+      proxyConcurrency: 1,
+      maxRetries: 1,
+      retryBaseDelayMs: 500,
+      autoDowngradeOn429: false,
+      stepUpSuccessThreshold: 30,
+      stallTimeoutSec: 15,
+    });
+  });
+
+  it('preserves valid partial overrides over base config', () => {
+    const base = { ...DEFAULT_UPLOAD_CONFIG, telegramConcurrency: 4 };
+    const res = sanitizeUploadConfig({ maxRetries: 7, stallTimeoutSec: 90 }, base);
+    expect(res.telegramConcurrency).toBe(4);
+    expect(res.maxRetries).toBe(7);
+    expect(res.stallTimeoutSec).toBe(90);
+    expect(res.autoDowngradeOn429).toBe(true);
   });
 });

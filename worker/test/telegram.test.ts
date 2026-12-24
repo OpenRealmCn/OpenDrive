@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
+  extractBotId,
   locateTelegramChunks,
+  parseTelegramBotPool,
+  resolveBotForMeta,
+  selectBotForChunk,
   TelegramDriver,
   TelegramRateLimitError,
   type FilePathCache,
@@ -153,5 +157,124 @@ describe('TelegramDriver streaming splice & 404/429 handling', () => {
         size: 4,
       })
     ).rejects.toSatisfy((err: unknown) => err instanceof TelegramRateLimitError && err.retryAfterSec === 12);
+  });
+});
+
+describe('Multi-Bot token pool selection & remote_meta mapping', () => {
+  it('parses primary TG_BOT_TOKEN + comma/newline TG_BOT_TOKENS, deduplicates, and extracts numeric bot IDs without secrets', () => {
+    const pool = parseTelegramBotPool({
+      TG_BOT_TOKEN: '111111:SECRET_AAA',
+      TG_BOT_TOKENS: '111111:SECRET_AAA, 222222:SECRET_BBB\n333333:SECRET_CCC',
+    });
+    expect(pool).toHaveLength(3);
+    expect(pool.map((b) => b.id)).toEqual(['111111', '222222', '333333']);
+    expect(pool.map((b) => b.index)).toEqual([0, 1, 2]);
+    expect(extractBotId('999888:XYZ_SECRET', 0)).toBe('999888');
+    expect(extractBotId('NO_COLON_TOKEN', 2)).toBe('bot_2');
+  });
+
+  it('round-robins bots by chunkIndex and resolves bot from remote_meta (with legacy fallback)', () => {
+    const pool = parseTelegramBotPool({
+      TG_BOT_TOKENS: '111:AAA,222:BBB',
+    });
+    expect(selectBotForChunk(pool, 0).id).toBe('111');
+    expect(selectBotForChunk(pool, 1).id).toBe('222');
+    expect(selectBotForChunk(pool, 2).id).toBe('111');
+
+    // Match by bot_id
+    expect(resolveBotForMeta(pool, JSON.stringify({ bot_id: '222', bot_index: 0 })).id).toBe('222');
+    // Match by bot_index when bot_id absent
+    expect(resolveBotForMeta(pool, JSON.stringify({ bot_index: 1 })).id).toBe('222');
+    // Legacy chunk without bot metadata -> falls back to first bot
+    expect(resolveBotForMeta(pool, JSON.stringify({ message_id: 99, chat_id: '-1001' })).id).toBe('111');
+    expect(resolveBotForMeta(pool, undefined).id).toBe('111');
+  });
+
+  it('uses per-chunk bot for upload, stores only bot_id/bot_index (never token), and uses matching bot for download & delete', async () => {
+    const multiEnv = {
+      TG_BOT_TOKEN: '111:TOK_ONE',
+      TG_BOT_TOKENS: '222:TOK_TWO',
+      TG_CHANNEL_ID: '-100999',
+    } as unknown as Env;
+
+    const seenUrls: string[] = [];
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      seenUrls.push(url);
+      if (url.includes('/sendDocument')) {
+        const isBot2 = url.includes('/bot222:TOK_TWO/');
+        return Response.json({
+          ok: true,
+          result: {
+            message_id: isBot2 ? 202 : 101,
+            chat: { id: -100999 },
+            document: { file_id: isBot2 ? 'fid_bot2' : 'fid_bot1', file_unique_id: 'u' },
+          },
+        });
+      }
+      if (url.includes('/getFile?file_id=fid_bot1')) {
+        return Response.json({ ok: true, result: { file_path: 'p1.bin' } });
+      }
+      if (url.includes('/getFile?file_id=fid_bot2')) {
+        return Response.json({ ok: true, result: { file_path: 'p2.bin' } });
+      }
+      if (url.includes('/p1.bin')) {
+        return new Response(new TextEncoder().encode('AAAA'), { status: 206 });
+      }
+      if (url.includes('/p2.bin')) {
+        return new Response(new TextEncoder().encode('BBBB'), { status: 206 });
+      }
+      if (url.includes('/deleteMessage')) {
+        return Response.json({ ok: true, result: true });
+      }
+      return new Response('unexpected', { status: 500 });
+    };
+
+    const driver = new TelegramDriver(multiEnv, { fetchFn: mockFetch, filePathCache: createMemoryCache() });
+    const up0 = await driver.uploadChunk({
+      fileId: 'f1',
+      storageKey: '-100999',
+      chunkIndex: 0,
+      body: new TextEncoder().encode('AAAA').buffer,
+      size: 4,
+    });
+    const up1 = await driver.uploadChunk({
+      fileId: 'f1',
+      storageKey: '-100999',
+      chunkIndex: 1,
+      body: new TextEncoder().encode('BBBB').buffer,
+      size: 4,
+    });
+
+    // Verify remoteMeta stores bot_id and NEVER the token secret
+    expect(up0.remoteMeta?.bot_id).toBe('111');
+    expect(up1.remoteMeta?.bot_id).toBe('222');
+    expect(JSON.stringify(up0.remoteMeta)).not.toContain('TOK_ONE');
+    expect(JSON.stringify(up1.remoteMeta)).not.toContain('TOK_TWO');
+
+    // Download both chunks and verify each slice hits its own bot
+    const { stream } = await driver.openDownloadStream({
+      file: { id: 'f1', size: 8, mime: 'text/plain', storageKey: '-100999' },
+      chunks: [
+        { chunkIndex: 0, size: 4, remoteId: up0.remoteId, remoteMeta: JSON.stringify(up0.remoteMeta) },
+        { chunkIndex: 1, size: 4, remoteId: up1.remoteId, remoteMeta: JSON.stringify(up1.remoteMeta) },
+      ],
+      range: { start: 0, end: 7 },
+    });
+    const downloaded = new TextDecoder().decode(await readAllBytes(stream));
+    expect(downloaded).toBe('AAAABBBB');
+    expect(seenUrls.some((u) => u.includes('/bot111:TOK_ONE/getFile?file_id=fid_bot1'))).toBe(true);
+    expect(seenUrls.some((u) => u.includes('/bot222:TOK_TWO/getFile?file_id=fid_bot2'))).toBe(true);
+
+    // Delete both chunks and verify each deleteMessage uses the owning bot
+    await driver.deleteObject({
+      storageKey: '-100999',
+      chunks: [
+        { remoteId: up0.remoteId, remoteMeta: JSON.stringify(up0.remoteMeta) },
+        { remoteId: up1.remoteId, remoteMeta: JSON.stringify(up1.remoteMeta) },
+      ],
+    });
+    expect(seenUrls.some((u) => u.includes('/bot111:TOK_ONE/deleteMessage'))).toBe(true);
+    expect(seenUrls.some((u) => u.includes('/bot222:TOK_TWO/deleteMessage'))).toBe(true);
   });
 });

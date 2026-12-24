@@ -189,7 +189,7 @@ export async function createSelfHostRuntime(opts?: {
     R2_CLASS_B_LIMIT: procEnv.R2_CLASS_B_LIMIT || '1000000000',
     WORKER_DAILY_SOFT_LIMIT: procEnv.WORKER_DAILY_SOFT_LIMIT || '1000000000',
     WORKER_DAILY_HARD_LIMIT: procEnv.WORKER_DAILY_HARD_LIMIT || '1000000000',
-    TG_ENABLED: procEnv.TG_ENABLED ?? (procEnv.TG_BOT_TOKEN && procEnv.TG_CHANNEL_ID ? 'true' : 'false'),
+    TG_ENABLED: procEnv.TG_ENABLED ?? ((procEnv.TG_BOT_TOKEN || procEnv.TG_BOT_TOKENS) && procEnv.TG_CHANNEL_ID ? 'true' : 'false'),
     TG_CHANNEL_ID: procEnv.TG_CHANNEL_ID || '',
     LOCAL_STORAGE: localStorageFlag,
     ADMIN_PASSWORD_HASH: secrets.adminPasswordHash,
@@ -199,6 +199,7 @@ export async function createSelfHostRuntime(opts?: {
     R2_ACCESS_KEY_ID: procEnv.R2_ACCESS_KEY_ID,
     R2_SECRET_ACCESS_KEY: procEnv.R2_SECRET_ACCESS_KEY,
     TG_BOT_TOKEN: procEnv.TG_BOT_TOKEN,
+    TG_BOT_TOKENS: procEnv.TG_BOT_TOKENS,
   };
 
   const staticDir = opts?.staticDir !== undefined ? opts.staticDir : resolveStaticDir();
@@ -247,7 +248,7 @@ async function main(): Promise<void> {
       console.log(
         `[OpenDrive Self-Hosted] Listening on http://${hostname}:${info.port} (storage: ${
           runtime.env.LOCAL_STORAGE === 'true' ? 'local-disk' : 'cloudflare-r2'
-        }, telegram: ${runtime.env.TG_ENABLED === 'true' && runtime.env.TG_BOT_TOKEN ? 'enabled' : 'disabled'})`
+        }, telegram: ${runtime.env.TG_ENABLED === 'true' && (runtime.env.TG_BOT_TOKEN || runtime.env.TG_BOT_TOKENS) ? 'enabled' : 'disabled'})`
       );
       if (runtime.generatedPasswordFile) {
         console.log(

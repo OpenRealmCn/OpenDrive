@@ -16,6 +16,7 @@ import {
   getConfiguredEndpoints,
   getMonthlyQuota,
   getSiteConfig,
+  getUploadConfig,
 } from './utils/quota';
 import { jsonError, jsonOk, redactSensitiveError } from './utils/range';
 
@@ -74,8 +75,11 @@ app.get('/api/config/endpoints', async (c) => {
 
 // Public non-sensitive site appearance & UX defaults
 app.get('/api/config/site', async (c) => {
-  const siteConfig = await getSiteConfig(c.env.DB);
-  return jsonOk(c, { siteConfig });
+  const [siteConfig, uploadConfig] = await Promise.all([
+    getSiteConfig(c.env.DB),
+    getUploadConfig(c.env.DB),
+  ]);
+  return jsonOk(c, { siteConfig, uploadConfig });
 });
 
 // Mount control plane routes

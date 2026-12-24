@@ -1,10 +1,18 @@
 import {
+  DEFAULT_UPLOAD_CONFIG,
   R2_MAX_SIGN_PARTS,
   type DriverId,
   type FileItem,
+  type UploadConfig,
   type UploadDriverChoice,
 } from '@shared/types';
 import { API_BASE, api, ApiClientError } from '../api/client';
+import {
+  computeBackoffMs,
+  RateLimitCoordinator,
+  runConcurrentChunkPool,
+  type ChunkUploadOutcome,
+} from './scheduler';
 
 export interface UploadTaskState {
   localId: string;
@@ -27,6 +35,20 @@ interface PersistedUploadSession {
   chunkCount: number;
   expiresAt: number;
   r2Parts: Array<{ partNumber: number; etag: string }>;
+}
+
+class StallTimeoutError extends Error {
+  constructor(sec: number) {
+    super(`上传超过 ${sec}s 无进度，已中断准备重试`);
+    this.name = 'StallTimeoutError';
+  }
+}
+
+class OfflinePauseError extends Error {
+  constructor() {
+    super('网络已断开');
+    this.name = 'OfflinePauseError';
+  }
 }
 
 function resumeKey(file: File, folderId: string | null): string {
@@ -64,6 +86,14 @@ function clearPersistedSession(key: string): void {
   }
 }
 
+export function clearUploadResumeKey(file: File, folderId: string | null): void {
+  clearPersistedSession(resumeKey(file, folderId));
+}
+
+export function getPersistedSessionId(file: File, folderId: string | null): string | null {
+  return loadPersistedSession(resumeKey(file, folderId))?.sessionId ?? null;
+}
+
 async function computeSha256Hex(buf: ArrayBuffer): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', buf);
   const bytes = new Uint8Array(digest);
@@ -72,6 +102,42 @@ async function computeSha256Hex(buf: ArrayBuffer): Promise<string> {
     hex += bytes[i]!.toString(16).padStart(2, '0');
   }
   return hex;
+}
+
+function isBrowserOnline(): boolean {
+  if (typeof navigator === 'undefined') return true;
+  return navigator.onLine !== false;
+}
+
+function waitForBrowserOnline(signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    if (isBrowserOnline()) {
+      resolve();
+      return;
+    }
+    const onOnline = () => {
+      cleanup();
+      resolve();
+    };
+    const onAbort = () => {
+      cleanup();
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    const cleanup = () => {
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', onOnline);
+      }
+      signal?.removeEventListener('abort', onAbort);
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', onOnline, { once: true });
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -92,24 +158,80 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+function isAbortError(err: unknown): boolean {
+  return err instanceof DOMException && err.name === 'AbortError';
+}
+
 function putBlobWithProgress(
   url: string,
   blob: Blob,
   onProgress: (loaded: number) => void,
+  stallTimeoutSec: number,
   signal?: AbortSignal
 ): Promise<{ etag: string }> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    if (!isBrowserOnline()) {
+      reject(new OfflinePauseError());
+      return;
+    }
+
     const xhr = new XMLHttpRequest();
     xhr.open('PUT', url, true);
 
-    const onAbort = () => xhr.abort();
+    let abortReason: 'signal' | 'stall' | 'offline' | null = null;
+    let lastLoaded = -1;
+    let stallTimer: number | undefined;
+
+    const resetStallTimer = (timeoutMs: number) => {
+      if (stallTimer !== undefined) window.clearTimeout(stallTimer);
+      stallTimer = window.setTimeout(() => {
+        abortReason = 'stall';
+        xhr.abort();
+      }, timeoutMs);
+    };
+
+    const onAbort = () => {
+      abortReason = 'signal';
+      xhr.abort();
+    };
+    const onOffline = () => {
+      abortReason = 'offline';
+      xhr.abort();
+    };
+
+    const cleanup = () => {
+      if (stallTimer !== undefined) {
+        window.clearTimeout(stallTimer);
+        stallTimer = undefined;
+      }
+      signal?.removeEventListener('abort', onAbort);
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('offline', onOffline);
+      }
+    };
+
     signal?.addEventListener('abort', onAbort, { once: true });
+    if (typeof window !== 'undefined') {
+      window.addEventListener('offline', onOffline, { once: true });
+    }
+    resetStallTimer(stallTimeoutSec * 1000);
 
     xhr.upload.onprogress = (ev) => {
+      if (ev.loaded > lastLoaded) {
+        lastLoaded = ev.loaded;
+        resetStallTimer(stallTimeoutSec * 1000);
+      }
       if (ev.lengthComputable) onProgress(ev.loaded);
     };
+    xhr.upload.onload = () => {
+      resetStallTimer(Math.max(stallTimeoutSec * 2, 120) * 1000);
+    };
     xhr.onload = () => {
-      signal?.removeEventListener('abort', onAbort);
+      cleanup();
       if (xhr.status >= 200 && xhr.status < 300) {
         const etag = (xhr.getResponseHeader('ETag') || '').replace(/^"|"$/g, '');
         onProgress(blob.size);
@@ -119,12 +241,22 @@ function putBlobWithProgress(
       }
     };
     xhr.onerror = () => {
-      signal?.removeEventListener('abort', onAbort);
-      reject(new Error('直传 R2 网络异常'));
+      cleanup();
+      if (!isBrowserOnline()) {
+        reject(new OfflinePauseError());
+      } else {
+        reject(new Error('直传 R2 网络异常'));
+      }
     };
     xhr.onabort = () => {
-      signal?.removeEventListener('abort', onAbort);
-      reject(new DOMException('Aborted', 'AbortError'));
+      cleanup();
+      if (abortReason === 'stall') {
+        reject(new StallTimeoutError(stallTimeoutSec));
+      } else if (abortReason === 'offline') {
+        reject(new OfflinePauseError());
+      } else {
+        reject(new DOMException('Aborted', 'AbortError'));
+      }
     };
     xhr.send(blob);
   });
@@ -137,15 +269,15 @@ interface ChunkPutResponse {
 }
 
 /**
- * Mode 3 (Telegram proxy-chunk) PUT via XMLHttpRequest so upload progress can be
- * reported in real time. Resolves with the HTTP response for any status; rejects
- * with a network Error, or DOMException('Aborted', 'AbortError') on abort.
+ * Mode 3 (Telegram / Local proxy-chunk) PUT via XMLHttpRequest with real-time progress,
+ * per-request stall timeout, and offline detection.
  */
 function putChunkWithProgress(
   url: string,
   chunkBuf: ArrayBuffer,
   sha256: string,
   onProgress: (loaded: number, total: number) => void,
+  stallTimeoutSec: number,
   signal?: AbortSignal
 ): Promise<ChunkPutResponse> {
   return new Promise((resolve, reject) => {
@@ -153,20 +285,64 @@ function putChunkWithProgress(
       reject(new DOMException('Aborted', 'AbortError'));
       return;
     }
+    if (!isBrowserOnline()) {
+      reject(new OfflinePauseError());
+      return;
+    }
+
     const xhr = new XMLHttpRequest();
     xhr.open('PUT', url, true);
     xhr.withCredentials = true;
     xhr.setRequestHeader('Content-Type', 'application/octet-stream');
     xhr.setRequestHeader('X-Chunk-Sha256', sha256);
 
-    const onAbort = () => xhr.abort();
+    let abortReason: 'signal' | 'stall' | 'offline' | null = null;
+    let lastLoaded = -1;
+    let stallTimer: number | undefined;
+
+    const resetStallTimer = (timeoutMs: number) => {
+      if (stallTimer !== undefined) window.clearTimeout(stallTimer);
+      stallTimer = window.setTimeout(() => {
+        abortReason = 'stall';
+        xhr.abort();
+      }, timeoutMs);
+    };
+
+    const onAbort = () => {
+      abortReason = 'signal';
+      xhr.abort();
+    };
+    const onOffline = () => {
+      abortReason = 'offline';
+      xhr.abort();
+    };
+    const cleanup = () => {
+      if (stallTimer !== undefined) {
+        window.clearTimeout(stallTimer);
+        stallTimer = undefined;
+      }
+      signal?.removeEventListener('abort', onAbort);
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('offline', onOffline);
+      }
+    };
+
     signal?.addEventListener('abort', onAbort, { once: true });
-    const cleanup = () => signal?.removeEventListener('abort', onAbort);
+    if (typeof window !== 'undefined') {
+      window.addEventListener('offline', onOffline, { once: true });
+    }
+    resetStallTimer(stallTimeoutSec * 1000);
 
     xhr.upload.onprogress = (ev) => {
+      if (ev.loaded > lastLoaded) {
+        lastLoaded = ev.loaded;
+        resetStallTimer(stallTimeoutSec * 1000);
+      }
       onProgress(ev.loaded, ev.lengthComputable ? ev.total : chunkBuf.byteLength);
     };
     xhr.upload.onload = () => {
+      // Bytes reached Worker; give generous window for Worker -> Telegram forwarding
+      resetStallTimer(Math.max(stallTimeoutSec * 2, 120) * 1000);
       onProgress(chunkBuf.byteLength, chunkBuf.byteLength);
     };
     xhr.onload = () => {
@@ -179,15 +355,25 @@ function putChunkWithProgress(
     };
     xhr.onerror = () => {
       cleanup();
-      reject(new Error('分片上传网络异常'));
+      if (!isBrowserOnline()) {
+        reject(new OfflinePauseError());
+      } else {
+        reject(new Error('分片上传网络异常'));
+      }
     };
     xhr.ontimeout = () => {
       cleanup();
-      reject(new Error('分片上传超时'));
+      reject(new StallTimeoutError(stallTimeoutSec));
     };
     xhr.onabort = () => {
       cleanup();
-      reject(new DOMException('Aborted', 'AbortError'));
+      if (abortReason === 'stall') {
+        reject(new StallTimeoutError(stallTimeoutSec));
+      } else if (abortReason === 'offline') {
+        reject(new OfflinePauseError());
+      } else {
+        reject(new DOMException('Aborted', 'AbortError'));
+      }
     };
     xhr.send(chunkBuf);
   });
@@ -198,10 +384,17 @@ export async function runFileUpload(opts: {
   folderId: string | null;
   driverChoice: UploadDriverChoice;
   signal: AbortSignal;
+  uploadConfig?: Partial<UploadConfig>;
   onUpdate: (patch: Partial<UploadTaskState>) => void;
 }): Promise<FileItem> {
   const { file, folderId, driverChoice, signal, onUpdate } = opts;
+  const cfg: UploadConfig = { ...DEFAULT_UPLOAD_CONFIG, ...(opts.uploadConfig ?? {}) };
   const rKey = resumeKey(file, folderId);
+
+  if (!isBrowserOnline()) {
+    onUpdate({ status: 'uploading', message: '网络已断开，恢复后自动继续' });
+    await waitForBrowserOnline(signal);
+  }
 
   let session = loadPersistedSession(rKey);
   let directUploadUrl: string | undefined;
@@ -256,23 +449,56 @@ export async function runFileUpload(opts: {
     });
   }
 
-  // Mode 1: R2 direct single PUT
+  // Mode 1: R2 direct single PUT (with offline pause + exponential backoff retries)
   if (session.mode === 'direct-single') {
     if (!directUploadUrl) {
       throw new Error('缺少 R2 单片直传 URL');
     }
-    await putBlobWithProgress(
-      directUploadUrl,
-      file,
-      (loaded) => onUpdate({ uploadedBytes: loaded }),
-      signal
-    );
+    let attempt = 0;
+    while (true) {
+      if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+      if (!isBrowserOnline()) {
+        onUpdate({ message: '网络已断开，恢复后自动继续' });
+        await waitForBrowserOnline(signal);
+        continue;
+      }
+      attempt++;
+      onUpdate({
+        message: attempt === 1 ? '正在直传 R2...' : `正在直传 R2（第 ${attempt} 次重试）...`,
+      });
+      try {
+        await putBlobWithProgress(
+          directUploadUrl,
+          file,
+          (loaded) => onUpdate({ uploadedBytes: loaded }),
+          cfg.stallTimeoutSec,
+          signal
+        );
+        break;
+      } catch (err) {
+        if (signal.aborted || isAbortError(err)) throw err;
+        if (err instanceof OfflinePauseError) {
+          attempt--; // Do not burn retry attempts on network disconnect
+          onUpdate({ message: '网络已断开，恢复后自动继续' });
+          await waitForBrowserOnline(signal);
+          continue;
+        }
+        onUpdate({ uploadedBytes: 0 });
+        if (attempt >= cfg.maxRetries) throw err;
+        const waitMs = computeBackoffMs(attempt, cfg.retryBaseDelayMs);
+        onUpdate({
+          message: `R2 上传异常，${Math.ceil(waitMs / 1000)}s 后重试（${attempt}/${cfg.maxRetries}）...`,
+        });
+        await sleep(waitMs, signal);
+      }
+    }
+    onUpdate({ message: '正在校验上传完整性...' });
     const doneFile = await api.uploads.complete(session.sessionId, []);
     clearPersistedSession(rKey);
     return doneFile;
   }
 
-  // Mode 2: R2 direct multipart presigned upload (10 MiB parts, concurrency 3)
+  // Mode 2: R2 direct multipart presigned upload (10 MiB parts, concurrency 3, offline + backoff)
   if (session.mode === 'direct-multipart') {
     const completedMap = new Map<number, string>();
     for (const p of session.r2Parts) {
@@ -297,6 +523,10 @@ export async function runFileUpload(opts: {
     // Batch sign up to 20 parts per request
     for (let i = 0; i < pendingParts.length; i += R2_MAX_SIGN_PARTS) {
       if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+      if (!isBrowserOnline()) {
+        onUpdate({ message: '网络已断开，恢复后自动继续' });
+        await waitForBrowserOnline(signal);
+      }
       const batch = pendingParts.slice(i, i + R2_MAX_SIGN_PARTS);
       const { parts: signedUrls } = await api.uploads.signParts(session.sessionId, batch);
 
@@ -319,7 +549,16 @@ export async function runFileUpload(opts: {
 
           let attempt = 0;
           while (true) {
+            if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+            if (!isBrowserOnline()) {
+              onUpdate({ message: '网络已断开，恢复后自动继续' });
+              await waitForBrowserOnline(signal);
+              continue;
+            }
             attempt++;
+            onUpdate({
+              message: `R2 并发直传中 · 已完成 ${completedMap.size}/${session!.chunkCount} 片`,
+            });
             try {
               const { etag } = await putBlobWithProgress(
                 item.url,
@@ -328,6 +567,7 @@ export async function runFileUpload(opts: {
                   inFlightBytes.set(item.partNumber, loaded);
                   emitProgress();
                 },
+                cfg.stallTimeoutSec,
                 signal
               );
               inFlightBytes.delete(item.partNumber);
@@ -341,8 +581,20 @@ export async function runFileUpload(opts: {
               break;
             } catch (err) {
               inFlightBytes.delete(item.partNumber);
-              if (signal.aborted || attempt >= 3) throw err;
-              await sleep(1000 * attempt, signal);
+              emitProgress();
+              if (signal.aborted || isAbortError(err)) throw err;
+              if (err instanceof OfflinePauseError) {
+                attempt--;
+                onUpdate({ message: '网络已断开，恢复后自动继续' });
+                await waitForBrowserOnline(signal);
+                continue;
+              }
+              if (attempt >= cfg.maxRetries) throw err;
+              const waitMs = computeBackoffMs(attempt, cfg.retryBaseDelayMs);
+              onUpdate({
+                message: `R2 分片 ${item.partNumber} 异常，${Math.ceil(waitMs / 1000)}s 后重试...`,
+              });
+              await sleep(waitMs, signal);
             }
           }
         }
@@ -351,6 +603,7 @@ export async function runFileUpload(opts: {
       await Promise.all([worker(), worker(), worker()]);
     }
 
+    onUpdate({ message: '正在合并 R2 分片...' });
     const partsPayload = Array.from(completedMap.entries())
       .sort((a, b) => a[0] - b[0])
       .map(([partNumber, etag]) => ({ partNumber, etag }));
@@ -359,92 +612,126 @@ export async function runFileUpload(opts: {
     return doneFile;
   }
 
-  // Mode 3: Telegram 19 MiB proxy-chunk upload (concurrency 1, SHA-256 + 429 Retry-After backoff)
+  // Mode 3: Concurrent proxy-chunk upload (Telegram 19 MiB or Local-Storage)
+  // with pipelined SHA-256, global 429 adaptive backoff, offline pause, and stall timeout
+  const isTelegram = session.driver === 'telegram';
+  const maxConcurrency = isTelegram ? cfg.telegramConcurrency : cfg.proxyConcurrency;
+
   let doneBytes = 0;
   for (const idx of uploadedChunkIndices) {
     const start = idx * session.chunkSize;
     doneBytes += Math.min(session.chunkSize, file.size - start);
   }
-  onUpdate({ uploadedBytes: doneBytes });
+  const inFlightBytes = new Map<number, number>();
+  const emitProgress = () => {
+    let extra = 0;
+    for (const v of inFlightBytes.values()) extra += v;
+    onUpdate({ uploadedBytes: Math.min(file.size, doneBytes + extra) });
+  };
+  emitProgress();
 
+  const pendingIndices: number[] = [];
   for (let idx = 0; idx < session.chunkCount; idx++) {
-    if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
-    if (uploadedChunkIndices.has(idx)) continue;
+    if (!uploadedChunkIndices.has(idx)) {
+      pendingIndices.push(idx);
+    }
+  }
 
-    const start = idx * session.chunkSize;
-    const end = Math.min(file.size, start + session.chunkSize);
-    const chunkBuf = await file.slice(start, end).arrayBuffer();
-    const sha256 = await computeSha256Hex(chunkBuf);
+  const coordinator = new RateLimitCoordinator({
+    maxConcurrency: Math.min(maxConcurrency, Math.max(1, pendingIndices.length)),
+    autoDowngrade: isTelegram ? cfg.autoDowngradeOn429 : false,
+    stepUpSuccessThreshold: cfg.stepUpSuccessThreshold,
+  });
 
-    let attempt = 0;
-    while (true) {
-      attempt++;
-      if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
-      onUpdate({
-        message:
-          session.driver === 'telegram'
-            ? `正在上传 Telegram 分片 ${idx + 1}/${session.chunkCount}`
-            : `正在上传分片 ${idx + 1}/${session.chunkCount}`,
-      });
+  const formatActiveStatus = (concurrency: number) =>
+    `并发 ${concurrency} 路上传中 · 已完成 ${uploadedChunkIndices.size}/${session!.chunkCount} 片`;
+
+  if (pendingIndices.length > 0) {
+    onUpdate({ message: formatActiveStatus(coordinator.currentConcurrency) });
+  }
+
+  interface PreparedChunk {
+    buf: ArrayBuffer;
+    sha256: string;
+  }
+
+  await runConcurrentChunkPool<PreparedChunk>({
+    indices: pendingIndices,
+    coordinator,
+    maxRetries: cfg.maxRetries,
+    retryBaseDelayMs: cfg.retryBaseDelayMs,
+    signal,
+    isOnline: isBrowserOnline,
+    waitForOnline: waitForBrowserOnline,
+    sleepFn: sleep,
+    prepareChunk: async (idx) => {
+      const start = idx * session!.chunkSize;
+      const end = Math.min(file.size, start + session!.chunkSize);
+      const buf = await file.slice(start, end).arrayBuffer();
+      const sha256 = await computeSha256Hex(buf);
+      return { buf, sha256 };
+    },
+    uploadChunk: async (idx, prepared): Promise<ChunkUploadOutcome> => {
+      const { buf: chunkBuf, sha256 } = prepared;
+      inFlightBytes.set(idx, 0);
+      emitProgress();
 
       let resp: ChunkPutResponse;
       try {
         resp = await putChunkWithProgress(
-          `${API_BASE}/api/uploads/${encodeURIComponent(session.sessionId)}/chunks/${idx}`,
+          `${API_BASE}/api/uploads/${encodeURIComponent(session!.sessionId)}/chunks/${idx}`,
           chunkBuf,
           sha256,
           (loaded, total) => {
-            onUpdate({
-              uploadedBytes: Math.min(file.size, doneBytes + Math.min(loaded, chunkBuf.byteLength)),
-            });
-            if (total > 0 && loaded >= total) {
+            inFlightBytes.set(idx, Math.min(loaded, chunkBuf.byteLength));
+            emitProgress();
+            if (isTelegram && coordinator.currentConcurrency === 1 && total > 0 && loaded >= total) {
               onUpdate({
-                message:
-                  session.driver === 'telegram'
-                    ? `分片 ${idx + 1}/${session.chunkCount} 已传至节点，正在转存 Telegram...`
-                    : `分片 ${idx + 1}/${session.chunkCount} 已传至服务器，正在写入存储...`,
+                message: `分片 ${idx + 1}/${session!.chunkCount} 已传至节点，正在转存 Telegram...`,
               });
             }
           },
+          cfg.stallTimeoutSec,
           signal
         );
       } catch (err) {
-        if (
-          signal.aborted ||
-          (err instanceof DOMException && err.name === 'AbortError')
-        ) {
+        inFlightBytes.delete(idx);
+        emitProgress();
+        if (signal.aborted || isAbortError(err)) {
           throw err;
         }
-        // Network error: retry up to 4 attempts with 1500 * attempt ms backoff
-        onUpdate({
-          uploadedBytes: Math.min(file.size, doneBytes),
-          message: `分片 ${idx + 1} 网络异常，准备重试...`,
-        });
-        if (attempt >= 4) {
-          throw new ApiClientError(
-            'NETWORK_ERROR',
-            `分片 ${idx + 1} 上传失败（网络异常）`,
-            0
-          );
+        if (err instanceof OfflinePauseError) {
+          return { kind: 'offline' };
         }
-        await sleep(1500 * attempt, signal);
-        continue;
+        const msg =
+          err instanceof Error && err.message
+            ? err.message
+            : `分片 ${idx + 1} 上传失败（网络异常）`;
+        return {
+          kind: 'retryable_error',
+          error: new ApiClientError('NETWORK_ERROR', msg, 0),
+        };
       }
 
       if (resp.status >= 200 && resp.status < 300) {
-        uploadedChunkIndices.add(idx);
-        doneBytes += chunkBuf.byteLength;
-        onUpdate({ uploadedBytes: Math.min(file.size, doneBytes) });
-        break;
+        inFlightBytes.delete(idx);
+        if (!uploadedChunkIndices.has(idx)) {
+          uploadedChunkIndices.add(idx);
+          doneBytes += chunkBuf.byteLength;
+        }
+        emitProgress();
+        return { kind: 'ok' };
       }
 
-      // SPEC §4.4: On Telegram 429, honor Retry-After + 1s backoff
+      inFlightBytes.delete(idx);
+      emitProgress();
+
       if (resp.status === 429) {
         const ra = Number(resp.retryAfter || '5');
-        const waitSec = (Number.isFinite(ra) && ra > 0 ? Math.ceil(ra) : 5) + 1;
-        onUpdate({ message: `触发 Telegram 频控，${waitSec}s 后自动重试分片 ${idx + 1}...` });
-        await sleep(waitSec * 1000, signal);
-        continue;
+        return {
+          kind: 'rate_limit',
+          retryAfterSec: Number.isFinite(ra) && ra > 0 ? Math.ceil(ra) : 5,
+        };
       }
 
       let errJson: { error?: { code?: string; message?: string } } | null = null;
@@ -453,17 +740,41 @@ export async function runFileUpload(opts: {
       } catch {
         errJson = null;
       }
-      onUpdate({ uploadedBytes: Math.min(file.size, doneBytes) });
-      if (attempt >= 4) {
-        throw new ApiClientError(
+      return {
+        kind: 'retryable_error',
+        error: new ApiClientError(
           errJson?.error?.code || `HTTP_${resp.status}`,
           errJson?.error?.message || `分片 ${idx + 1} 上传失败 (${resp.status})`,
           resp.status
-        );
+        ),
+      };
+    },
+    onChunkDone: (_idx, activeConcurrency) => {
+      onUpdate({ message: formatActiveStatus(activeConcurrency) });
+    },
+    onRateLimitPause: (hit) => {
+      const suffix = hit.downgraded ? `（并发降为 ${hit.newConcurrency}）` : '';
+      onUpdate({
+        message: `触发 Telegram 频控，全部通道 ${hit.waitSec}s 后恢复${suffix}`,
+      });
+    },
+    onOfflinePause: () => {
+      onUpdate({ message: '网络已断开，恢复后自动继续' });
+    },
+    onOnlineResume: (activeConcurrency) => {
+      onUpdate({ message: `网络已恢复 · ${formatActiveStatus(activeConcurrency)}` });
+    },
+    onConcurrencyChange: (newConcurrency, reason) => {
+      if (reason === 'stepup') {
+        onUpdate({ message: `网络稳定，并发恢复至 ${newConcurrency} 路 · 已完成 ${uploadedChunkIndices.size}/${session!.chunkCount} 片` });
       }
-      await sleep(1500 * attempt, signal);
-    }
-  }
+    },
+    onChunkRetry: (idx, attempt, waitMs) => {
+      onUpdate({
+        message: `分片 ${idx + 1} 异常，${Math.ceil(waitMs / 1000)}s 后重试（${attempt}/${cfg.maxRetries}）...`,
+      });
+    },
+  });
 
   onUpdate({ message: '正在校验分片完整性...' });
   const doneFile = await api.uploads.complete(session.sessionId);

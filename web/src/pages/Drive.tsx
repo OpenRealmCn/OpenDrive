@@ -50,7 +50,7 @@ import { ShareModal } from '../components/ShareModal';
 import { UploadQueue } from '../components/UploadQueue';
 import { downloadSegmentedWithFailover } from '../download/downloader';
 import { useAppTheme } from '../theme/ThemeContext';
-import { runFileUpload, type UploadTaskState } from '../upload/uploader';
+import { clearUploadResumeKey, getPersistedSessionId, runFileUpload, type UploadTaskState } from '../upload/uploader';
 
 interface Props {
   onNavigate: (section: NavSection) => void;
@@ -64,7 +64,7 @@ interface PendingUploadMeta {
 }
 
 export function Drive({ onNavigate, onLoggedOut }: Props) {
-  const { siteConfig } = useAppTheme();
+  const { siteConfig, uploadConfig } = useAppTheme();
 
   const [folderId, setFolderId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
@@ -89,6 +89,8 @@ export function Drive({ onNavigate, onLoggedOut }: Props) {
 
   const [uploadTasks, setUploadTasks] = useState<UploadTaskState[]>([]);
   const abortControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const abortReasonRef = useRef<Map<string, 'pause' | 'cancel'>>(new Map());
+  const uploadSessionRef = useRef<Map<string, string>>(new Map());
   const uploadMetaRef = useRef<Map<string, PendingUploadMeta>>(new Map());
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -175,48 +177,114 @@ export function Drive({ onNavigate, onLoggedOut }: Props) {
     void loadQuota();
   }, [probe, loadQuota]);
 
+  // Warn before closing/reloading page while uploads are active
+  const hasActiveUploads = uploadTasks.some(
+    (t) => t.status === 'uploading' || t.status === 'pending'
+  );
+  useEffect(() => {
+    if (!hasActiveUploads) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [hasActiveUploads]);
+
   const startSingleUpload = useCallback(
     (localId: string, file: File, targetFolderId: string | null, driver: UploadDriverChoice) => {
       const controller = new AbortController();
+      abortReasonRef.current.delete(localId);
       abortControllersRef.current.set(localId, controller);
       uploadMetaRef.current.set(localId, { file, folderId: targetFolderId, driver });
 
       setUploadTasks((prev) => {
-        const exists = prev.some((t) => t.localId === localId);
+        const existing = prev.find((t) => t.localId === localId);
         const initial: UploadTaskState = {
           localId,
           fileName: file.name,
           totalSize: file.size,
-          uploadedBytes: 0,
+          uploadedBytes: existing?.status === 'paused' ? existing.uploadedBytes : 0,
           driver,
-          status: 'pending',
-          message: '等待上传...',
+          sessionId: existing?.sessionId,
+          status: 'uploading',
+          message: existing?.status === 'paused' ? '正在恢复断点续传...' : '等待上传...',
         };
-        return exists
+        return existing
           ? prev.map((t) => (t.localId === localId ? initial : t))
           : [...prev, initial];
       });
 
-      void runFileUpload({
+      runFileUpload({
         file,
         folderId: targetFolderId,
         driverChoice: driver,
         signal: controller.signal,
+        uploadConfig,
         onUpdate: (patch) => {
+          if (patch.sessionId) {
+            uploadSessionRef.current.set(localId, patch.sessionId);
+          }
           setUploadTasks((prev) =>
             prev.map((t) => (t.localId === localId ? { ...t, ...patch } : t))
           );
-          if (patch.status === 'done') {
-            uploadMetaRef.current.delete(localId);
-            void loadFolder(folderId, searchQuery);
-            void loadQuota();
-          }
         },
-      }).finally(() => {
-        abortControllersRef.current.delete(localId);
-      });
+      })
+        .then((doneFile) => {
+          uploadMetaRef.current.delete(localId);
+          uploadSessionRef.current.delete(localId);
+          setUploadTasks((prev) =>
+            prev.map((t) =>
+              t.localId === localId
+                ? {
+                    ...t,
+                    uploadedBytes: file.size,
+                    status: 'done',
+                    message: '上传完成',
+                    result: doneFile,
+                  }
+                : t
+            )
+          );
+          void loadFolder(folderId, searchQuery);
+          void loadQuota();
+        })
+        .catch((err: unknown) => {
+          const reason = abortReasonRef.current.get(localId);
+          abortReasonRef.current.delete(localId);
+          const isAbort = err instanceof DOMException && err.name === 'AbortError';
+          if (isAbort && reason === 'pause') {
+            setUploadTasks((prev) =>
+              prev.map((t) =>
+                t.localId === localId
+                  ? { ...t, status: 'paused', message: '已暂停，点击继续可断点续传' }
+                  : t
+              )
+            );
+            return;
+          }
+          if (isAbort || reason === 'cancel') {
+            setUploadTasks((prev) =>
+              prev.map((t) =>
+                t.localId === localId
+                  ? { ...t, status: 'canceled', message: '已取消上传' }
+                  : t
+              )
+            );
+            return;
+          }
+          const msg = err instanceof Error ? err.message : '上传失败';
+          setUploadTasks((prev) =>
+            prev.map((t) =>
+              t.localId === localId ? { ...t, status: 'error', message: msg } : t
+            )
+          );
+        })
+        .finally(() => {
+          abortControllersRef.current.delete(localId);
+        });
     },
-    [folderId, searchQuery, loadFolder, loadQuota]
+    [folderId, searchQuery, uploadConfig, loadFolder, loadQuota]
   );
 
   const enqueueFiles = useCallback(
@@ -231,9 +299,55 @@ export function Drive({ onNavigate, onLoggedOut }: Props) {
     [folderId, driverChoice, startSingleUpload]
   );
 
+  const handlePauseUpload = (localId: string) => {
+    abortReasonRef.current.set(localId, 'pause');
+    const ctrl = abortControllersRef.current.get(localId);
+    if (ctrl) {
+      ctrl.abort();
+    } else {
+      setUploadTasks((prev) =>
+        prev.map((t) =>
+          t.localId === localId
+            ? { ...t, status: 'paused', message: '已暂停，点击继续可断点续传' }
+            : t
+        )
+      );
+    }
+  };
+
+  const handleResumeUpload = (localId: string) => {
+    const meta = uploadMetaRef.current.get(localId);
+    if (meta) {
+      startSingleUpload(localId, meta.file, meta.folderId, meta.driver);
+    }
+  };
+
   const handleCancelUpload = (localId: string) => {
+    abortReasonRef.current.set(localId, 'cancel');
     const ctrl = abortControllersRef.current.get(localId);
     if (ctrl) ctrl.abort();
+
+    const meta = uploadMetaRef.current.get(localId);
+    const sessionId =
+      uploadSessionRef.current.get(localId) ||
+      (meta ? getPersistedSessionId(meta.file, meta.folderId) : null);
+
+    if (meta) {
+      clearUploadResumeKey(meta.file, meta.folderId);
+    }
+    uploadSessionRef.current.delete(localId);
+
+    setUploadTasks((prev) =>
+      prev.map((t) =>
+        t.localId === localId ? { ...t, status: 'canceled', message: '已取消上传' } : t
+      )
+    );
+
+    if (sessionId) {
+      void api.uploads.abort(sessionId).catch(() => {
+        // Best-effort remote cleanup
+      });
+    }
   };
 
   const handleRetryUpload = (localId: string) => {
@@ -243,8 +357,18 @@ export function Drive({ onNavigate, onLoggedOut }: Props) {
     }
   };
 
+  const handleRetryAllFailed = () => {
+    for (const task of uploadTasks) {
+      if (task.status === 'error') {
+        handleRetryUpload(task.localId);
+      }
+    }
+  };
+
   const handleClearDoneUploads = () => {
-    setUploadTasks((prev) => prev.filter((t) => t.status === 'uploading' || t.status === 'pending'));
+    setUploadTasks((prev) =>
+      prev.filter((t) => t.status === 'uploading' || t.status === 'pending' || t.status === 'paused')
+    );
   };
 
   // Drag & drop handlers
@@ -756,8 +880,11 @@ export function Drive({ onNavigate, onLoggedOut }: Props) {
       {/* Floating Upload Queue */}
       <UploadQueue
         tasks={uploadTasks}
+        onPause={handlePauseUpload}
+        onResume={handleResumeUpload}
         onCancel={handleCancelUpload}
         onRetry={handleRetryUpload}
+        onRetryAllFailed={handleRetryAllFailed}
         onClearDone={handleClearDoneUploads}
       />
 

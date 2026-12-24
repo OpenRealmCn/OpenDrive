@@ -27,6 +27,7 @@ export interface Env {
   R2_ACCESS_KEY_ID?: string;
   R2_SECRET_ACCESS_KEY?: string;
   TG_BOT_TOKEN?: string;
+  TG_BOT_TOKENS?: string;
 }
 
 export function parseIntEnv(val: string | undefined, fallback: number): number {

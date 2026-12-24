@@ -1,4 +1,4 @@
-import type { SiteConfig, ThemeMode, ThemePresetId } from '@shared/types';
+import { DEFAULT_UPLOAD_CONFIG, type SiteConfig, type ThemeMode, type ThemePresetId, type UploadConfig } from '@shared/types';
 import CssBaseline from '@mui/material/CssBaseline';
 import { ThemeProvider as MuiThemeProvider } from '@mui/material/styles';
 import useMediaQuery from '@mui/material/useMediaQuery';
@@ -29,8 +29,10 @@ export const DEFAULT_SITE_CONFIG: SiteConfig = {
 
 interface ThemeContextValue {
   siteConfig: SiteConfig;
+  uploadConfig: UploadConfig;
   refreshSiteConfig: () => Promise<void>;
   applySiteConfig: (cfg: SiteConfig, syncLocalAppearance?: boolean) => void;
+  applyUploadConfig: (cfg: UploadConfig) => void;
   mode: ThemeMode;
   resolvedMode: 'light' | 'dark';
   preset: ThemePresetId;
@@ -74,6 +76,7 @@ function readStoredPreset(): ThemePresetId | null {
 export function AppThemeProvider({ children }: { children: ReactNode }) {
   const prefersDark = useMediaQuery('(prefers-color-scheme: dark)');
   const [siteConfig, setSiteConfig] = useState<SiteConfig>(DEFAULT_SITE_CONFIG);
+  const [uploadConfig, setUploadConfig] = useState<UploadConfig>(DEFAULT_UPLOAD_CONFIG);
   const [userMode, setUserMode] = useState<ThemeMode | null>(() => readStoredMode());
   const [userPreset, setUserPreset] = useState<ThemePresetId | null>(() => readStoredPreset());
 
@@ -118,11 +121,18 @@ export function AppThemeProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  const applyUploadConfig = useCallback((cfg: UploadConfig) => {
+    setUploadConfig({ ...DEFAULT_UPLOAD_CONFIG, ...cfg });
+  }, []);
+
   const refreshSiteConfig = useCallback(async () => {
     try {
-      const { siteConfig: remote } = await api.config.site();
+      const { siteConfig: remote, uploadConfig: remoteUpload } = await api.config.site();
       if (remote) {
         setSiteConfig(remote);
+      }
+      if (remoteUpload) {
+        setUploadConfig({ ...DEFAULT_UPLOAD_CONFIG, ...remoteUpload });
       }
     } catch {
       // Fallback to defaults silently
@@ -145,8 +155,10 @@ export function AppThemeProvider({ children }: { children: ReactNode }) {
   const value = useMemo<ThemeContextValue>(
     () => ({
       siteConfig,
+      uploadConfig,
       refreshSiteConfig,
       applySiteConfig,
+      applyUploadConfig,
       mode,
       resolvedMode,
       preset,
@@ -156,8 +168,10 @@ export function AppThemeProvider({ children }: { children: ReactNode }) {
     }),
     [
       siteConfig,
+      uploadConfig,
       refreshSiteConfig,
       applySiteConfig,
+      applyUploadConfig,
       mode,
       resolvedMode,
       preset,

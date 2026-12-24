@@ -9,9 +9,114 @@ export class TelegramRateLimitError extends Error {
   }
 }
 
+export interface BotPoolEntry {
+  /** Non-secret bot identifier (numeric prefix before ':', or 'bot_<idx>' fallback). NEVER stores the token secret. */
+  id: string;
+  token: string;
+  index: number;
+}
+
+/**
+ * Extract a non-secret bot identifier from a Telegram Bot Token (<numeric_id>:<secret>).
+ * Never returns the secret portion of the token.
+ */
+export function extractBotId(token: string, fallbackIndex = 0): string {
+  const colonIdx = token.indexOf(':');
+  if (colonIdx > 0) {
+    const prefix = token.slice(0, colonIdx).trim();
+    if (/^\d+$/.test(prefix)) {
+      return prefix;
+    }
+  }
+  return `bot_${fallbackIndex}`;
+}
+
+/**
+ * Parse single TG_BOT_TOKEN + optional multi-token TG_BOT_TOKENS (comma/newline separated)
+ * into a deduplicated, ordered BotPoolEntry list.
+ * TG_BOT_TOKEN is always placed first when present for 100% backward compatibility.
+ */
+export function parseTelegramBotPool(
+  env: Pick<Env, 'TG_BOT_TOKEN' | 'TG_BOT_TOKENS'>
+): BotPoolEntry[] {
+  const rawTokens: string[] = [];
+  const primary = env.TG_BOT_TOKEN?.trim();
+  if (primary) {
+    rawTokens.push(primary);
+  }
+  const extra = env.TG_BOT_TOKENS?.trim();
+  if (extra) {
+    for (const part of extra.split(/[\r\n,]+/)) {
+      const cleaned = part.trim();
+      if (cleaned) rawTokens.push(cleaned);
+    }
+  }
+
+  const seen = new Set<string>();
+  const pool: BotPoolEntry[] = [];
+  for (const token of rawTokens) {
+    if (seen.has(token)) continue;
+    seen.add(token);
+    const index = pool.length;
+    pool.push({
+      id: extractBotId(token, index),
+      token,
+      index,
+    });
+  }
+  return pool;
+}
+
+/**
+ * Deterministic round-robin bot selection per chunk index.
+ */
+export function selectBotForChunk(pool: BotPoolEntry[], chunkIndex: number): BotPoolEntry {
+  if (pool.length === 0) {
+    throw new Error('Telegram bot pool is empty');
+  }
+  const idx = Math.abs(Math.floor(chunkIndex)) % pool.length;
+  return pool[idx]!;
+}
+
+/**
+ * Resolve which bot in the pool owns a previously uploaded chunk from its remote_meta.
+ * Falls back to pool[0] for legacy chunks that have no bot_id/bot_index metadata.
+ */
+export function resolveBotForMeta(
+  pool: BotPoolEntry[],
+  remoteMeta?: string | Record<string, unknown> | null
+): BotPoolEntry {
+  if (pool.length === 0) {
+    throw new Error('Telegram bot pool is empty');
+  }
+  if (!remoteMeta) return pool[0]!;
+  let meta: { bot_id?: string; bot_index?: number } | null = null;
+  if (typeof remoteMeta === 'string') {
+    try {
+      meta = JSON.parse(remoteMeta) as { bot_id?: string; bot_index?: number };
+    } catch {
+      return pool[0]!;
+    }
+  } else {
+    meta = remoteMeta as { bot_id?: string; bot_index?: number };
+  }
+  if (meta?.bot_id) {
+    const byId = pool.find((b) => b.id === String(meta!.bot_id));
+    if (byId) return byId;
+  }
+  if (typeof meta?.bot_index === 'number' && Number.isInteger(meta.bot_index)) {
+    if (meta.bot_index >= 0 && meta.bot_index < pool.length) {
+      return pool[meta.bot_index]!;
+    }
+  }
+  return pool[0]!;
+}
+
+
 export interface ChunkSlicePlan {
   chunkIndex: number;
   remoteId: string;
+  remoteMeta?: string;
   chunkSize: number;
   localStart: number; // inclusive
   localEnd: number;   // inclusive
@@ -29,7 +134,7 @@ export interface ChunkLocalizationResult {
  * Workers' 50 subrequest limit.
  */
 export function locateTelegramChunks(
-  chunks: Array<{ chunkIndex: number; size: number; remoteId: string }>,
+  chunks: Array<{ chunkIndex: number; size: number; remoteId: string; remoteMeta?: string }>,
   range: ByteRange,
   maxChunksPerReq = TG_MAX_CHUNKS_PER_REQ
 ): ChunkLocalizationResult {
@@ -54,13 +159,17 @@ export function locateTelegramChunks(
 
     const localStart = Math.max(0, range.start - chStart);
     const localEnd = Math.min(ch.size - 1, range.end - chStart);
-    slices.push({
+    const slicePlan: ChunkSlicePlan = {
       chunkIndex: ch.chunkIndex,
       remoteId: ch.remoteId,
       chunkSize: ch.size,
       localStart,
       localEnd,
-    });
+    };
+    if (ch.remoteMeta !== undefined) {
+      slicePlan.remoteMeta = ch.remoteMeta;
+    }
+    slices.push(slicePlan);
     actualEnd = chStart + localEnd;
   }
 
@@ -153,13 +262,13 @@ export class TelegramDriver implements StorageDriver {
     this.filePathCache = deps.filePathCache ?? createWorkersFilePathCache();
   }
 
-  private requireConfig(): { botToken: string; channelId: string } {
-    const botToken = this.env.TG_BOT_TOKEN?.trim();
+  private requireConfig(): { pool: BotPoolEntry[]; channelId: string } {
+    const pool = parseTelegramBotPool(this.env);
     const channelId = this.env.TG_CHANNEL_ID?.trim();
-    if (!botToken || !channelId) {
-      throw new Error('Telegram driver is not configured (missing TG_BOT_TOKEN or TG_CHANNEL_ID)');
+    if (pool.length === 0 || !channelId) {
+      throw new Error('Telegram driver is not configured (missing TG_BOT_TOKEN/TG_BOT_TOKENS or TG_CHANNEL_ID)');
     }
-    return { botToken, channelId };
+    return { pool, channelId };
   }
 
   async initUpload(_input: {
@@ -183,7 +292,9 @@ export class TelegramDriver implements StorageDriver {
     if (input.size <= 0 || input.size > TG_CHUNK_SIZE) {
       throw new Error(`Chunk size ${input.size} exceeds Telegram 19 MiB limit (${TG_CHUNK_SIZE})`);
     }
-    const { botToken, channelId } = this.requireConfig();
+    const { pool, channelId } = this.requireConfig();
+    const bot = selectBotForChunk(pool, input.chunkIndex);
+    const botToken = bot.token;
     const chatId = input.storageKey || channelId;
 
     const bytes =
@@ -240,6 +351,8 @@ export class TelegramDriver implements StorageDriver {
         message_id: data.result.message_id,
         chat_id: String(data.result.chat?.id ?? chatId),
         file_unique_id: data.result.document.file_unique_id,
+        bot_id: bot.id,
+        bot_index: bot.index,
       },
     };
   }
@@ -327,7 +440,7 @@ export class TelegramDriver implements StorageDriver {
     stream: ReadableStream<Uint8Array>;
     actualRange: ByteRange;
   }> {
-    const { botToken } = this.requireConfig();
+    const { pool } = this.requireConfig();
     const { slices, actualRange } = locateTelegramChunks(
       input.chunks,
       input.range,
@@ -351,7 +464,8 @@ export class TelegramDriver implements StorageDriver {
       await closeActiveReader();
       if (sliceCursor >= slices.length) return false;
       const slice = slices[sliceCursor++]!;
-      const resp = await this.fetchSliceResponse(botToken, slice);
+      const sliceBot = resolveBotForMeta(pool, slice.remoteMeta);
+      const resp = await this.fetchSliceResponse(sliceBot.token, slice);
       if (!resp.body) {
         throw new Error(`Empty response body for Telegram chunk ${slice.chunkIndex}`);
       }
@@ -434,15 +548,21 @@ export class TelegramDriver implements StorageDriver {
     storageKey: string;
     chunks: Array<{ remoteId: string; remoteMeta?: string }>;
   }): Promise<void> {
-    const botToken = this.env.TG_BOT_TOKEN?.trim();
-    if (!botToken) return;
+    const pool = parseTelegramBotPool(this.env);
+    if (pool.length === 0) return;
     for (const ch of input.chunks) {
       if (!ch.remoteMeta) continue;
       try {
-        const meta = JSON.parse(ch.remoteMeta) as { message_id?: number; chat_id?: string };
+        const meta = JSON.parse(ch.remoteMeta) as {
+          message_id?: number;
+          chat_id?: string;
+          bot_id?: string;
+          bot_index?: number;
+        };
         const chatId = meta.chat_id || input.storageKey || this.env.TG_CHANNEL_ID;
         if (chatId && typeof meta.message_id === 'number') {
-          await deleteTelegramMessage(botToken, chatId, meta.message_id, this.fetchFn);
+          const bot = resolveBotForMeta(pool, meta);
+          await deleteTelegramMessage(bot.token, chatId, meta.message_id, this.fetchFn);
         }
       } catch {
         // Ignore malformed meta

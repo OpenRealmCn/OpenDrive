@@ -25,9 +25,30 @@ export interface SiteConfig {
   defaultShareExpiryDays: number | null;
 }
 
+export interface UploadConfig {
+  telegramConcurrency: number;
+  proxyConcurrency: number;
+  maxRetries: number;
+  retryBaseDelayMs: number;
+  autoDowngradeOn429: boolean;
+  stepUpSuccessThreshold: number;
+  stallTimeoutSec: number;
+}
+
+export const DEFAULT_UPLOAD_CONFIG: UploadConfig = {
+  telegramConcurrency: 3,
+  proxyConcurrency: 4,
+  maxRetries: 5,
+  retryBaseDelayMs: 1500,
+  autoDowngradeOn429: true,
+  stepUpSuccessThreshold: 8,
+  stallTimeoutSec: 60,
+};
+
 export interface TelegramStorageStats {
   enabled: boolean;
   configured: boolean;
+  botCount: number;
   fileCount: number;
   usedBytes: number;
   channelIdMasked: string | null;
@@ -222,6 +243,7 @@ export interface QuotaStatus {
   };
   telegramUploadsMonth: number;
   siteConfig?: SiteConfig;
+  uploadConfig?: UploadConfig;
   telegramStats?: TelegramStorageStats;
   r2RoutingLimits?: R2RoutingLimits;
 }
@@ -232,6 +254,7 @@ export interface AdminSettingsPayload {
   readOnlyCircuitBreaker?: boolean;
   publicShareCacheEnabled?: boolean;
   siteConfig?: Partial<SiteConfig>;
+  uploadConfig?: Partial<UploadConfig>;
   r2SoftLimitBytes?: number;
   r2HardLimitBytes?: number;
 }

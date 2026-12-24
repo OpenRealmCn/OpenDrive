@@ -9,6 +9,7 @@ import type {
   PublicShareInfo,
   QuotaStatus,
   SiteConfig,
+  UploadConfig,
   ShareItem,
   SignedPartUrl,
   UploadInitRequest,
@@ -78,7 +79,7 @@ export const api = {
   },
   config: {
     endpoints: () => apiFetch<{ endpoints: DownloadEndpoint[] }>('/api/config/endpoints'),
-    site: () => apiFetch<{ siteConfig: SiteConfig }>('/api/config/site'),
+    site: () => apiFetch<{ siteConfig: SiteConfig; uploadConfig?: UploadConfig }>('/api/config/site'),
   },
   folders: {
     list: (params: { parentId?: string | null; q?: string; page?: number; limit?: number } = {}) => {

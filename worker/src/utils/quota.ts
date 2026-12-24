@@ -1,16 +1,19 @@
-import type {
-  DownloadEndpoint,
-  FileViewMode,
-  QuotaMetric,
-  QuotaStatus,
-  R2DownloadMode,
-  R2RoutingLimits,
-  SiteConfig,
-  TelegramStorageStats,
-  ThemeMode,
-  ThemePresetId,
-  UploadDriverChoice,
+import {
+  DEFAULT_UPLOAD_CONFIG,
+  type DownloadEndpoint,
+  type FileViewMode,
+  type QuotaMetric,
+  type QuotaStatus,
+  type R2DownloadMode,
+  type R2RoutingLimits,
+  type SiteConfig,
+  type TelegramStorageStats,
+  type ThemeMode,
+  type ThemePresetId,
+  type UploadConfig,
+  type UploadDriverChoice,
 } from '@shared/types';
+import { parseTelegramBotPool } from '../drivers/telegram';
 import type { Env } from '../env';
 import { isTruthyEnv, parseIntEnv } from '../env';
 
@@ -94,6 +97,36 @@ export async function getSiteConfig(db: D1Database): Promise<SiteConfig> {
   return sanitizeSiteConfig(stored, DEFAULT_SITE_CONFIG);
 }
 
+function clampInt(val: unknown, min: number, max: number, fallback: number): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(val)));
+}
+
+export function sanitizeUploadConfig(
+  raw: Partial<UploadConfig> | null | undefined,
+  base: UploadConfig = DEFAULT_UPLOAD_CONFIG
+): UploadConfig {
+  if (!raw || typeof raw !== 'object') return { ...base };
+  return {
+    telegramConcurrency: clampInt(raw.telegramConcurrency, 1, 6, base.telegramConcurrency),
+    proxyConcurrency: clampInt(raw.proxyConcurrency, 1, 8, base.proxyConcurrency),
+    maxRetries: clampInt(raw.maxRetries, 1, 10, base.maxRetries),
+    retryBaseDelayMs: clampInt(raw.retryBaseDelayMs, 500, 10_000, base.retryBaseDelayMs),
+    autoDowngradeOn429:
+      typeof raw.autoDowngradeOn429 === 'boolean'
+        ? raw.autoDowngradeOn429
+        : base.autoDowngradeOn429,
+    stepUpSuccessThreshold: clampInt(raw.stepUpSuccessThreshold, 2, 30, base.stepUpSuccessThreshold),
+    stallTimeoutSec: clampInt(raw.stallTimeoutSec, 15, 300, base.stallTimeoutSec),
+  };
+}
+
+export async function getUploadConfig(db: D1Database): Promise<UploadConfig> {
+  const stored = await getSetting<Partial<UploadConfig> | null>(db, 'upload_config', null);
+  return sanitizeUploadConfig(stored, DEFAULT_UPLOAD_CONFIG);
+}
+
+
 export async function getEffectiveR2Limits(env: Env): Promise<R2RoutingLimits> {
   const envSoft = parseIntEnv(env.R2_SOFT_LIMIT_BYTES, 9_126_805_504);
   const envHard = parseIntEnv(env.R2_HARD_LIMIT_BYTES, 10_200_547_328);
@@ -139,9 +172,11 @@ export async function getTelegramStorageStats(env: Env): Promise<TelegramStorage
      WHERE driver = 'telegram' AND status IN ('uploading', 'ready') AND deleted_at IS NULL`
   ).first<{ cnt: number; total: number }>();
 
+  const botPool = parseTelegramBotPool(env);
   return {
     enabled: isTruthyEnv(env.TG_ENABLED),
-    configured: Boolean(env.TG_BOT_TOKEN?.trim() && env.TG_CHANNEL_ID?.trim()),
+    configured: botPool.length > 0 && Boolean(env.TG_CHANNEL_ID?.trim()),
+    botCount: botPool.length,
     fileCount: Number(row?.cnt ?? 0),
     usedBytes: Number(row?.total ?? 0),
     channelIdMasked: maskChannelId(env.TG_CHANNEL_ID),
@@ -366,6 +401,7 @@ export async function buildQuotaStatus(env: Env, now = new Date()): Promise<Quot
     r2DownloadMode,
     publicShareCache,
     siteConfig,
+    uploadConfig,
     telegramStats,
     r2RoutingLimits,
   ] = await Promise.all([
@@ -379,6 +415,7 @@ export async function buildQuotaStatus(env: Env, now = new Date()): Promise<Quot
     getEffectiveR2DownloadMode(env),
     getSetting<boolean>(env.DB, 'public_share_cache_enabled', false),
     getSiteConfig(env.DB),
+    getUploadConfig(env.DB),
     getTelegramStorageStats(env),
     getEffectiveR2Limits(env),
   ]);
@@ -430,6 +467,7 @@ export async function buildQuotaStatus(env: Env, now = new Date()): Promise<Quot
     },
     telegramUploadsMonth: monthly.tgUploads,
     siteConfig,
+    uploadConfig,
     telegramStats,
     r2RoutingLimits,
   };

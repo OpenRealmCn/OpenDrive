@@ -18,7 +18,7 @@ import {
   selectUploadDriver,
   StorageQuotaError,
 } from '../drivers/router';
-import { deleteTelegramMessage, TelegramRateLimitError } from '../drivers/telegram';
+import { deleteTelegramMessage, parseTelegramBotPool, resolveBotForMeta, TelegramRateLimitError } from '../drivers/telegram';
 import { isTruthyEnv, type Env } from '../env';
 import { requireAdmin } from '../middleware/auth';
 import { recordQuotaDelta } from '../utils/quota';
@@ -474,19 +474,25 @@ uploadRoutes.put('/:sessionId/chunks/:idx', async (c) => {
     .run();
 
   // Best-effort async delete old Telegram message on idempotent retry
-  if (session.driver === 'telegram' && prevChunk?.remote_meta && c.env.TG_BOT_TOKEN) {
-    try {
-      const prevMeta = JSON.parse(prevChunk.remote_meta) as {
-        message_id?: number;
-        chat_id?: string;
-      };
-      if (prevMeta.chat_id && typeof prevMeta.message_id === 'number') {
-        c.executionCtx.waitUntil(
-          deleteTelegramMessage(c.env.TG_BOT_TOKEN, prevMeta.chat_id, prevMeta.message_id)
-        );
+  if (session.driver === 'telegram' && prevChunk?.remote_meta) {
+    const pool = parseTelegramBotPool(c.env);
+    if (pool.length > 0) {
+      try {
+        const prevMeta = JSON.parse(prevChunk.remote_meta) as {
+          message_id?: number;
+          chat_id?: string;
+          bot_id?: string;
+          bot_index?: number;
+        };
+        if (prevMeta.chat_id && typeof prevMeta.message_id === 'number') {
+          const prevBot = resolveBotForMeta(pool, prevMeta);
+          c.executionCtx.waitUntil(
+            deleteTelegramMessage(prevBot.token, prevMeta.chat_id, prevMeta.message_id)
+          );
+        }
+      } catch {
+        // Ignore malformed previous metadata
       }
-    } catch {
-      // Ignore malformed previous metadata
     }
   }
 

@@ -25,7 +25,7 @@
 | **五标签系统控制台** | `/admin` 内置「系统概览与配额」「站点与外观」「存储与分流策略」「下载加速节点」「分享与安全」五大管理模块，配置持久化即时生效 |
 | **零超额配额熔断** | 内置 R2 容量软/硬上限、R2 Class A/B 月度计数、Worker 每日请求数熔断保护与只读开关，防止免费套餐产生意外账单 |
 | **多下载加速节点** | 支持配置多个下载入口（如 Cloudflare 默认节点 + 国内备案 EdgeOne / ESA CDN 节点），前端实时测速切换，CDN 达月度 80% 配额自动回退 |
-| **断点续传与实时进度** | R2 分片直传（10 MiB × 3 并发）与代理/Telegram 分片上传（`XMLHttpRequest` 实时进度条 + SHA-256 校验 + 429 自动退避重试）；下载支持完整 HTTP Range 206 断点续传 |
+| **并发分片与断点续传** | R2 分片直传（10 MiB × 3 并发）与 Telegram/本地代理并发分片上传（可配并发数 + 流水线 SHA-256 + 全局 429 频控自适应降级 + 多 Bot 池 + 断网自动暂停续传 + 暂停/继续/取消）；下载支持完整 HTTP Range 206 断点续传 |
 | **安全外链分享** | 支持公开分享、提取码保护（PBKDF2-SHA256）、有效期与最大下载次数限制、一键撤销及全端强制下线 |
 
 ---
@@ -156,6 +156,7 @@ npx wrangler secret put R2_ACCOUNT_ID         # Cloudflare Account ID
 npx wrangler secret put R2_ACCESS_KEY_ID
 npx wrangler secret put R2_SECRET_ACCESS_KEY
 npx wrangler secret put TG_BOT_TOKEN          # 可选，启用 Telegram 驱动时必填
+npx wrangler secret put TG_BOT_TOKENS         # 可选，多 Bot 并发池（逗号或换行分隔，所有 Bot 均需加入同一私有频道并设为管理员）
 ```
 
 ### 5. 部署后端 Worker 与前端站点
@@ -272,7 +273,8 @@ server {
 | `R2_BUCKET_NAME` | 通用 | 否 | `opendrive` | R2 存储桶名称 |
 | `R2_DOWNLOAD_MODE` | 通用 | 否 | `presigned` / `proxy` | `presigned`（R2 预签名直链）或 `proxy`（经服务端流式代理） |
 | `TG_ENABLED` | 通用 | 否 | `true` / `false` | 是否启用 Telegram 私有频道存储驱动 |
-| `TG_BOT_TOKEN` | 通用 | TG 必填 | — | Telegram Bot API Token |
+| `TG_BOT_TOKEN` | 通用 | TG 必填（或配 `TG_BOT_TOKENS`） | — | 主 Telegram Bot API Token |
+| `TG_BOT_TOKENS` | 通用 | 否 | — | 可选多 Bot Token 池（逗号或换行分隔）；分片按索引轮询不同 Bot 上传并自动绑定下载/删除所用 Bot，**所有 Bot 必须同为目标私有频道的管理员** |
 | `TG_CHANNEL_ID` | 通用 | TG 必填 | — | Telegram 私有频道 ID（`-100` 开头） |
 | `R2_SOFT_LIMIT_BYTES` | 通用 | 否 | CF 8.5 GiB / 自部署 1 TiB | 自动分流软上限（超过后 `auto` 上传自动转存 Telegram） |
 | `R2_HARD_LIMIT_BYTES` | 通用 | 否 | CF 9.5 GiB / 自部署 2 TiB | 写入硬上限（超过后拒绝写入以防超额扣费） |

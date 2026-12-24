@@ -1,14 +1,16 @@
-import type {
-  DownloadEndpoint,
-  FileViewMode,
-  QuotaMetric,
-  QuotaStatus,
-  R2DownloadMode,
-  ShareItem,
-  SiteConfig,
-  ThemeMode,
-  ThemePresetId,
-  UploadDriverChoice,
+import {
+  DEFAULT_UPLOAD_CONFIG,
+  type DownloadEndpoint,
+  type FileViewMode,
+  type QuotaMetric,
+  type QuotaStatus,
+  type R2DownloadMode,
+  type ShareItem,
+  type SiteConfig,
+  type ThemeMode,
+  type ThemePresetId,
+  type UploadConfig,
+  type UploadDriverChoice,
 } from '@shared/types';
 import AddIcon from '@mui/icons-material/Add';
 import CheckIcon from '@mui/icons-material/Check';
@@ -130,7 +132,7 @@ function MetricCard({
 export function AdminQuota({ initialTab = 'overview', onNavigate, onLoggedOut }: Props) {
   const theme = useTheme();
   const isDesktop = useMediaQuery(theme.breakpoints.up('md'));
-  const { applySiteConfig, setMode, setPreset } = useAppTheme();
+  const { applySiteConfig, applyUploadConfig, setMode, setPreset } = useAppTheme();
 
   const [tab, setTab] = useState<AdminTabKey>(initialTab);
   const [status, setStatus] = useState<QuotaStatus | null>(null);
@@ -142,6 +144,7 @@ export function AdminQuota({ initialTab = 'overview', onNavigate, onLoggedOut }:
 
   // Editable form states
   const [siteForm, setSiteForm] = useState<SiteConfig>(DEFAULT_SITE_CONFIG);
+  const [uploadForm, setUploadForm] = useState<UploadConfig>(DEFAULT_UPLOAD_CONFIG);
   const [r2Mode, setR2Mode] = useState<R2DownloadMode>('presigned');
   const [readOnly, setReadOnly] = useState(false);
   const [shareCache, setShareCache] = useState(false);
@@ -178,6 +181,7 @@ export function AdminQuota({ initialTab = 'overview', onNavigate, onLoggedOut }:
   const hydrateFromStatus = useCallback((q: QuotaStatus) => {
     setStatus(q);
     if (q.siteConfig) setSiteForm(q.siteConfig);
+    if (q.uploadConfig) setUploadForm({ ...DEFAULT_UPLOAD_CONFIG, ...q.uploadConfig });
     setR2Mode(q.r2DownloadMode);
     setReadOnly(q.readOnlyCircuitBreaker);
     setShareCache(q.publicShareCacheEnabled);
@@ -248,9 +252,11 @@ export function AdminQuota({ initialTab = 'overview', onNavigate, onLoggedOut }:
         siteConfig: {
           defaultUploadDriver: siteForm.defaultUploadDriver,
         },
+        uploadConfig: uploadForm,
       });
       hydrateFromStatus(updated);
       if (updated.siteConfig) applySiteConfig(updated.siteConfig, false);
+      if (updated.uploadConfig) applyUploadConfig(updated.uploadConfig);
       setSnack('存储与分流策略已保存');
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存失败');
@@ -591,7 +597,7 @@ export function AdminQuota({ initialTab = 'overview', onNavigate, onLoggedOut }:
                             />
                           </Stack>
                           <Typography variant="body2" color="text.secondary">
-                            频道 ID：{status.telegramStats?.channelIdMasked || '未设置'} · 单片 19 MiB 自动流式分片与 Range 拼装
+                            频道 ID：{status.telegramStats?.channelIdMasked || '未设置'} · Bot 池：{status.telegramStats?.botCount ?? 0} 个 · 单片 19 MiB 并发分片与 Range 拼装
                           </Typography>
                         </Box>
 
@@ -866,6 +872,128 @@ export function AdminQuota({ initialTab = 'overview', onNavigate, onLoggedOut }:
                         />
                       </Stack>
 
+
+                      <Divider />
+
+                      <Box>
+                        <Typography variant="subtitle1" sx={{ mb: 0.5, fontWeight: 600 }}>
+                          上传并发与重试策略
+                        </Typography>
+                        <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+                          控制 Telegram / 本地代理分片上传的并发通道数、429 全局频控自适应降级与断网重试参数（保存后立即对前端生效）
+                        </Typography>
+
+                        <Box
+                          sx={{
+                            display: 'grid',
+                            gap: 2,
+                            gridTemplateColumns: { xs: '1fr', sm: 'repeat(2, 1fr)', md: 'repeat(3, 1fr)' },
+                          }}
+                        >
+                          <TextField
+                            label="Telegram 并发通道数"
+                            type="number"
+                            size="small"
+                            value={uploadForm.telegramConcurrency}
+                            onChange={(e) =>
+                              setUploadForm((prev) => ({
+                                ...prev,
+                                telegramConcurrency: Math.max(1, Math.min(6, Number(e.target.value) || 1)),
+                              }))
+                            }
+                            slotProps={{ htmlInput: { min: 1, max: 6, step: 1 } }}
+                            helperText="范围 1–6（默认 3，配合多 Bot 池可设 4–6）"
+                          />
+                          <TextField
+                            label="本地 / 代理并发通道数"
+                            type="number"
+                            size="small"
+                            value={uploadForm.proxyConcurrency}
+                            onChange={(e) =>
+                              setUploadForm((prev) => ({
+                                ...prev,
+                                proxyConcurrency: Math.max(1, Math.min(8, Number(e.target.value) || 1)),
+                              }))
+                            }
+                            slotProps={{ htmlInput: { min: 1, max: 8, step: 1 } }}
+                            helperText="自托管本地磁盘分片并发（1–8，默认 4）"
+                          />
+                          <TextField
+                            label="单片最大重试次数"
+                            type="number"
+                            size="small"
+                            value={uploadForm.maxRetries}
+                            onChange={(e) =>
+                              setUploadForm((prev) => ({
+                                ...prev,
+                                maxRetries: Math.max(1, Math.min(10, Number(e.target.value) || 1)),
+                              }))
+                            }
+                            slotProps={{ htmlInput: { min: 1, max: 10, step: 1 } }}
+                            helperText="网络异常/超时重试上限（1–10，默认 5；断网暂停不计次）"
+                          />
+                          <TextField
+                            label="重试基础退避 (ms)"
+                            type="number"
+                            size="small"
+                            value={uploadForm.retryBaseDelayMs}
+                            onChange={(e) =>
+                              setUploadForm((prev) => ({
+                                ...prev,
+                                retryBaseDelayMs: Math.max(500, Math.min(10000, Number(e.target.value) || 1500)),
+                              }))
+                            }
+                            slotProps={{ htmlInput: { min: 500, max: 10000, step: 250 } }}
+                            helperText="指数退避基础间隔（500–10000 ms，默认 1500）"
+                          />
+                          <TextField
+                            label="单请求无进度超时 (秒)"
+                            type="number"
+                            size="small"
+                            value={uploadForm.stallTimeoutSec}
+                            onChange={(e) =>
+                              setUploadForm((prev) => ({
+                                ...prev,
+                                stallTimeoutSec: Math.max(15, Math.min(300, Number(e.target.value) || 60)),
+                              }))
+                            }
+                            slotProps={{ htmlInput: { min: 15, max: 300, step: 5 } }}
+                            helperText="无字节进度超过此时长自动中断重试（15–300s，默认 60）"
+                          />
+                          <TextField
+                            label="恢复并发连续成功阈值"
+                            type="number"
+                            size="small"
+                            value={uploadForm.stepUpSuccessThreshold}
+                            onChange={(e) =>
+                              setUploadForm((prev) => ({
+                                ...prev,
+                                stepUpSuccessThreshold: Math.max(2, Math.min(30, Number(e.target.value) || 8)),
+                              }))
+                            }
+                            slotProps={{ htmlInput: { min: 2, max: 30, step: 1 } }}
+                            helperText="降级后连续成功 N 片自动回升并发（2–30，默认 8）"
+                          />
+                        </Box>
+
+                        <Box sx={{ mt: 1.5 }}>
+                          <FormControlLabel
+                            control={
+                              <Switch
+                                checked={uploadForm.autoDowngradeOn429}
+                                onChange={(e) =>
+                                  setUploadForm((prev) => ({
+                                    ...prev,
+                                    autoDowngradeOn429: e.target.checked,
+                                  }))
+                                }
+                              />
+                            }
+                            label="触发 Telegram 429 频控时自动全局冷却并降级并发（每次 -1，最低 1 路）"
+                          />
+                        </Box>
+                      </Box>
+
                       <Alert
                         severity={
                           status?.telegramStats?.enabled && status?.telegramStats?.configured
@@ -875,7 +1003,7 @@ export function AdminQuota({ initialTab = 'overview', onNavigate, onLoggedOut }:
                       >
                         Telegram 私有频道状态：
                         {status?.telegramStats?.enabled && status?.telegramStats?.configured
-                          ? `已就绪（频道 ${status.telegramStats.channelIdMasked}，已归档 ${status.telegramStats.fileCount} 个文件）`
+                          ? `已就绪（频道 ${status.telegramStats.channelIdMasked}，已配置 ${status.telegramStats.botCount} 个 Bot，已归档 ${status.telegramStats.fileCount} 个文件）`
                           : '未启用或缺少 Bot Token / Channel ID'}
                       </Alert>
 

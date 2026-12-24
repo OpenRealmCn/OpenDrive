@@ -6,9 +6,11 @@ import {
   buildQuotaStatus,
   getEffectiveR2Limits,
   getSiteConfig,
+  getUploadConfig,
   R2_SAFE_MIN_BYTES,
   recordQuotaDelta,
   sanitizeSiteConfig,
+  sanitizeUploadConfig,
   setSetting,
 } from '../utils/quota';
 import { jsonError, jsonOk } from '../utils/range';
@@ -100,6 +102,12 @@ adminRoutes.put('/settings', async (c) => {
     const current = await getSiteConfig(c.env.DB);
     const merged = sanitizeSiteConfig(body.siteConfig, current);
     await setSetting(c.env.DB, 'site_config', merged);
+  }
+
+  if (body.uploadConfig !== undefined) {
+    const current = await getUploadConfig(c.env.DB);
+    const merged = sanitizeUploadConfig(body.uploadConfig, current);
+    await setSetting(c.env.DB, 'upload_config', merged);
   }
 
   if (body.r2SoftLimitBytes !== undefined || body.r2HardLimitBytes !== undefined) {
