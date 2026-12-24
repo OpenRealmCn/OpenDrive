@@ -29,7 +29,7 @@ import Tooltip from '@mui/material/Tooltip';
 import Typography from '@mui/material/Typography';
 import { useTheme } from '@mui/material/styles';
 import useMediaQuery from '@mui/material/useMediaQuery';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { formatBytes } from '../download/downloader';
 import {
   detectCodeLanguage,
@@ -80,6 +80,8 @@ export function FilePreviewModal({
   const [zoom, setZoom] = useState(1);
   const [mdMode, setMdMode] = useState<'rendered' | 'source'>('rendered');
   const [copied, setCopied] = useState(false);
+  const resolvePreviewUrlRef = useRef(resolvePreviewUrl);
+  resolvePreviewUrlRef.current = resolvePreviewUrl;
 
   const kind = useMemo(
     () => (file ? detectPreviewKind(file.name, file.mime) : 'unsupported'),
@@ -134,7 +136,7 @@ export function FilePreviewModal({
 
     (async () => {
       try {
-        const res = await resolvePreviewUrl(file);
+        const res = await resolvePreviewUrlRef.current(file);
         if (ac.signal.aborted) return;
         setPreviewUrl(res.url);
 
@@ -169,7 +171,7 @@ export function FilePreviewModal({
     })();
 
     return () => ac.abort();
-  }, [open, file, kind, resolvePreviewUrl]);
+  }, [open, file, kind]);
 
   // Keyboard shortcuts for gallery navigation & image zoom
   useEffect(() => {

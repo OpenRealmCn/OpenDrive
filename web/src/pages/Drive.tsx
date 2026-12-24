@@ -877,6 +877,22 @@ export function Drive({ onNavigate, onLoggedOut }: Props) {
         </DialogActions>
       </Dialog>
 
+      {/* File Preview Modal */}
+      <FilePreviewModal
+        open={Boolean(previewFile)}
+        file={previewFile}
+        siblings={listing?.files ?? []}
+        onSelectFile={(f) => setPreviewFile(f as FileItem)}
+        resolvePreviewUrl={(f) =>
+          api.files.downloadUrl(f.id, {
+            endpointId: selectedEndpointId || undefined,
+            inline: true,
+          })
+        }
+        onDownload={(f) => void handleDownloadFile(f as FileItem)}
+        onClose={() => setPreviewFile(null)}
+      />
+
       {/* Share Modal */}
       {shareFile && <ShareModal file={shareFile} onClose={() => setShareFile(null)} />}
 
