@@ -63,7 +63,23 @@ export interface ShareSessionPayload {
   exp: number; // unix seconds
 }
 
-export type SignedCookiePayload = AdminSessionPayload | ShareSessionPayload;
+export interface Pending2faPayload {
+  sub: '2fa_pending';
+  ver: number;
+  exp: number; // unix seconds
+}
+
+export interface TotpSetupPayload {
+  sub: 'totp_setup';
+  secret: string;
+  exp: number; // unix seconds
+}
+
+export type SignedCookiePayload =
+  | AdminSessionPayload
+  | ShareSessionPayload
+  | Pending2faPayload
+  | TotpSetupPayload;
 
 export async function signPayload<T extends SignedCookiePayload>(
   secret: string,

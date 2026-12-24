@@ -20,6 +20,10 @@ export interface Env {
   LOCAL_STORAGE?: string;
   SELFHOST_MODE?: string;
   OFFLINE_ALLOW_PRIVATE_HOSTS?: string;
+  WEBAUTHN_RP_ID?: string;
+  WEBAUTHN_ORIGIN?: string;
+  TG_NOTIFY_CHAT_ID?: string;
+  TG_API_BASE?: string;
 
   // Secrets (injected via `wrangler secret put`)
   ADMIN_PASSWORD_HASH: string;

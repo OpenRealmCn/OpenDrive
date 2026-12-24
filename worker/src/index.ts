@@ -9,6 +9,8 @@ import { authRoutes } from './routes/auth';
 import { downloadRoutes } from './routes/download';
 import { fileRoutes } from './routes/files';
 import { folderRoutes } from './routes/folders';
+import { opsRoutes } from './routes/ops';
+import { securityRoutes } from './routes/security';
 import { adminShareRoutes, publicShareRoutes } from './routes/shares';
 import { offlineRoutes } from './routes/offline';
 import { uploadRoutes } from './routes/uploads';
@@ -22,10 +24,24 @@ import {
   getSiteConfig,
   getUploadConfig,
 } from './utils/quota';
+import { cleanupOldAuditLogs } from './utils/audit';
+import { createDatabaseBackup } from './utils/backup';
+import { checkAndNotifyQuotas, notifyBackupFailure } from './utils/notify';
 import { jsonError, jsonOk, redactSensitiveError } from './utils/range';
 
 export const app = new Hono<{ Bindings: Env }>();
-export { cleanupExpiredUploads };
+export { cleanupExpiredUploads, cleanupOldAuditLogs, createDatabaseBackup, checkAndNotifyQuotas };
+
+export async function runDailyBackupJob(env: Env): Promise<{ ok: boolean; name?: string; error?: string }> {
+  try {
+    const res = await createDatabaseBackup(env);
+    return { ok: true, name: res.backup.name };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    await notifyBackupFailure(env, msg).catch(() => {});
+    return { ok: false, error: msg };
+  }
+}
 
 // Strict CORS anchored to APP_ORIGIN (supports localhost during local dev)
 app.use('*', async (c, next) => {
@@ -45,7 +61,7 @@ app.use('*', async (c, next) => {
     },
     credentials: true,
     allowMethods: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowHeaders: ['Content-Type', 'Range', 'X-Chunk-Sha256'],
+    allowHeaders: ['Content-Type', 'Range', 'X-Chunk-Sha256', 'X-Share-Token'],
     exposeHeaders: [
       'Content-Length',
       'Content-Range',
@@ -97,6 +113,8 @@ app.route('/api/uploads', uploadRoutes);
 app.route('/api/shares', adminShareRoutes);
 app.route('/api/s', publicShareRoutes);
 app.route('/api/admin/webdav', webdavAdminRoutes);
+app.route('/api/admin/security', securityRoutes);
+app.route('/api/admin', opsRoutes);
 app.route('/api/admin', adminRoutes);
 app.route('/api/offline', offlineRoutes);
 
@@ -118,16 +136,42 @@ app.onError((err, c) => {
 
 export default {
   fetch: app.fetch,
-  async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext) {
+  async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext) {
+    if (controller.cron === '0 19 * * *') {
+      ctx.waitUntil(
+        (async () => {
+          const [backupRes, auditDeleted, quotaAlerts] = await Promise.all([
+            runDailyBackupJob(env),
+            cleanupOldAuditLogs(env.DB).catch(() => 0),
+            checkAndNotifyQuotas(env).catch(() => ({ checked: 0, sent: 0 })),
+          ]);
+          console.log(
+            'OpenDrive daily cron summary:',
+            JSON.stringify({ backupRes, auditDeleted, quotaAlerts })
+          );
+        })()
+      );
+      return;
+    }
+
     ctx.waitUntil(
-      Promise.all([
-        cleanupExpiredUploads(env).then((summary) => {
-          console.log('OpenDrive cleanup summary:', JSON.stringify(summary));
-        }),
-        resumeStalledOfflineJobs(env).then((summary) => {
-          console.log('OpenDrive offline resume summary:', JSON.stringify(summary));
-        }),
-      ])
+      (async () => {
+        const [summary, offlineSummary, auditDeleted, quotaAlerts] = await Promise.all([
+          cleanupExpiredUploads(env),
+          resumeStalledOfflineJobs(env).catch(() => ({ resumed: 0, errors: 0 })),
+          cleanupOldAuditLogs(env.DB).catch(() => 0),
+          checkAndNotifyQuotas(env).catch(() => ({ checked: 0, sent: 0 })),
+        ]);
+        // Also prune expired WebAuthn challenges
+        await env.DB.prepare('DELETE FROM webauthn_challenges WHERE expires_at < ?')
+          .bind(Date.now())
+          .run()
+          .catch(() => {});
+        console.log(
+          'OpenDrive cleanup summary:',
+          JSON.stringify({ ...summary, offlineSummary, auditDeleted, quotaAlerts })
+        );
+      })()
     );
   },
 };

@@ -5,7 +5,14 @@ import { fileURLToPath } from 'node:url';
 import { serve } from '@hono/node-server';
 import type { R2DownloadMode } from '@shared/types';
 import type { Env } from '../../worker/src/env';
-import { app, cleanupExpiredUploads } from '../../worker/src/index';
+import {
+  app,
+  checkAndNotifyQuotas,
+  cleanupExpiredUploads,
+  cleanupOldAuditLogs,
+  runDailyBackupJob,
+} from '../../worker/src/index';
+import { resumeStalledOfflineJobs } from '../../worker/src/utils/offline';
 import { LocalR2Bucket } from './local-r2';
 import { resolveRuntimeSecrets } from './secrets';
 import { SqliteD1Database } from './sqlite-d1';
@@ -204,6 +211,10 @@ export async function createSelfHostRuntime(opts?: {
     LOCAL_STORAGE: localStorageFlag,
     SELFHOST_MODE: 'true',
     OFFLINE_ALLOW_PRIVATE_HOSTS: procEnv.OFFLINE_ALLOW_PRIVATE_HOSTS,
+    WEBAUTHN_RP_ID: procEnv.WEBAUTHN_RP_ID,
+    WEBAUTHN_ORIGIN: procEnv.WEBAUTHN_ORIGIN,
+    TG_NOTIFY_CHAT_ID: procEnv.TG_NOTIFY_CHAT_ID,
+    TG_API_BASE: procEnv.TG_API_BASE,
     ADMIN_PASSWORD_HASH: secrets.adminPasswordHash,
     SESSION_SECRET: secrets.sessionSecret,
     DOWNLOAD_SIGN_SECRET: secrets.downloadSignSecret,
@@ -276,12 +287,17 @@ async function main(): Promise<void> {
     }
   );
 
-  // Run expired-upload & soft-delete cleanup every 6 hours
+  // Run expired-upload, audit retention & quota alert check every 6 hours
   const SIX_HOURS_MS = 6 * 60 * 60 * 1000;
   const cleanupTimer = setInterval(() => {
-    cleanupExpiredUploads(runtime.env)
-      .then((summary) => {
-        console.log('[OpenDrive Cleanup]', JSON.stringify(summary));
+    Promise.all([
+      cleanupExpiredUploads(runtime.env),
+      resumeStalledOfflineJobs(runtime.env).catch(() => ({ resumed: 0, errors: 0 })),
+      cleanupOldAuditLogs(runtime.env.DB).catch(() => 0),
+      checkAndNotifyQuotas(runtime.env).catch(() => ({ checked: 0, sent: 0 })),
+    ])
+      .then(([summary, auditDeleted, quotaAlerts]) => {
+        console.log('[OpenDrive Cleanup]', JSON.stringify({ ...summary, auditDeleted, quotaAlerts }));
       })
       .catch((err) => {
         console.error('[OpenDrive Cleanup Error]', err);
@@ -289,9 +305,23 @@ async function main(): Promise<void> {
   }, SIX_HOURS_MS);
   cleanupTimer.unref();
 
+  // Run daily database backup every 24 hours
+  const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+  const backupTimer = setInterval(() => {
+    runDailyBackupJob(runtime.env)
+      .then((res) => {
+        console.log('[OpenDrive Daily Backup]', JSON.stringify(res));
+      })
+      .catch((err) => {
+        console.error('[OpenDrive Daily Backup Error]', err);
+      });
+  }, ONE_DAY_MS);
+  backupTimer.unref();
+
   const shutdown = (signal: string) => {
     console.log(`[OpenDrive Self-Hosted] Received ${signal}, shutting down...`);
     clearInterval(cleanupTimer);
+    clearInterval(backupTimer);
     server.close(() => {
       runtime.sqliteDb.close();
       process.exit(0);

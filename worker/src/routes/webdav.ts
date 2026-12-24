@@ -1,3 +1,5 @@
+import { audit } from '../utils/audit';
+import { deleteFileWithRefCount } from '../utils/dedup';
 import { TG_CHUNK_SIZE, type DriverId } from '@shared/types';
 import { Hono, type Context } from 'hono';
 import { getDriverById, selectUploadDriver, StorageQuotaError } from '../drivers/router';
@@ -200,53 +202,7 @@ async function* iterateFixedChunks(
 }
 
 async function deleteFileRecord(env: Env, file: Pick<FileRow, 'id' | 'driver' | 'storage_key'>): Promise<void> {
-  const chunks = await env.DB.prepare(
-    'SELECT remote_id, remote_meta FROM file_chunks WHERE file_id = ?'
-  )
-    .bind(file.id)
-    .all<{ remote_id: string; remote_meta: string | null }>();
-
-  const chunkList = chunks.results ?? [];
-  let deletableChunks = chunkList;
-  // Avoid deleting shared Telegram chunks referenced by copied files
-  if (file.driver === 'telegram' && chunkList.length > 0) {
-    deletableChunks = [];
-    for (const ch of chunkList) {
-      const ref = await env.DB.prepare(
-        'SELECT COUNT(*) AS cnt FROM file_chunks WHERE remote_id = ? AND file_id != ?'
-      )
-        .bind(ch.remote_id, file.id)
-        .first<{ cnt: number }>();
-      if (Number(ref?.cnt ?? 0) === 0) {
-        deletableChunks.push(ch);
-      }
-    }
-  }
-
-  try {
-    const driver = getDriverById(env, file.driver);
-    await driver.deleteObject({
-      storageKey: file.storage_key || `files/${file.id}`,
-      chunks: deletableChunks.map((ch) => ({
-        remoteId: ch.remote_id,
-        remoteMeta: ch.remote_meta ?? undefined,
-      })),
-    });
-  } catch (err) {
-    console.error('WebDAV remote delete failed:', redactSensitiveError(err));
-  }
-
-  const now = Date.now();
-  await env.DB.batch([
-    env.DB.prepare('DELETE FROM file_chunks WHERE file_id = ?').bind(file.id),
-    env.DB.prepare('UPDATE shares SET revoked_at = ? WHERE file_id = ? AND revoked_at IS NULL').bind(
-      now,
-      file.id
-    ),
-    env.DB.prepare(
-      `UPDATE files SET status = 'deleted', deleted_at = ?, updated_at = ? WHERE id = ?`
-    ).bind(now, now, file.id),
-  ]);
+  await deleteFileWithRefCount(env, file.id);
 }
 
 async function deleteFolderCascade(env: Env, folderId: string): Promise<void> {
@@ -1129,16 +1085,45 @@ async function handleWebDavRequest(c: Context<{ Bindings: Env }>): Promise<Respo
         return await handleGetOrHead(c, segments, false);
       case 'HEAD':
         return await handleGetOrHead(c, segments, true);
-      case 'PUT':
-        return await handlePut(c, segments);
-      case 'MKCOL':
-        return await handleMkcol(c, segments);
-      case 'DELETE':
-        return await handleDelete(c, segments);
-      case 'MOVE':
-        return await handleMoveOrCopy(c, segments, true);
-      case 'COPY':
-        return await handleMoveOrCopy(c, segments, false);
+      case 'PUT': {
+        const res = await handlePut(c, segments);
+        if (res.status >= 200 && res.status < 300) {
+          await audit(c, 'webdav.put', '/' + segments.join('/'), { status: res.status });
+        }
+        return res;
+      }
+      case 'MKCOL': {
+        const res = await handleMkcol(c, segments);
+        if (res.status >= 200 && res.status < 300) {
+          await audit(c, 'webdav.mkcol', '/' + segments.join('/'));
+        }
+        return res;
+      }
+      case 'DELETE': {
+        const res = await handleDelete(c, segments);
+        if (res.status >= 200 && res.status < 300) {
+          await audit(c, 'webdav.delete', '/' + segments.join('/'));
+        }
+        return res;
+      }
+      case 'MOVE': {
+        const res = await handleMoveOrCopy(c, segments, true);
+        if (res.status >= 200 && res.status < 300) {
+          await audit(c, 'webdav.move', '/' + segments.join('/'), {
+            destination: c.req.header('Destination') || null,
+          });
+        }
+        return res;
+      }
+      case 'COPY': {
+        const res = await handleMoveOrCopy(c, segments, false);
+        if (res.status >= 200 && res.status < 300) {
+          await audit(c, 'webdav.copy', '/' + segments.join('/'), {
+            destination: c.req.header('Destination') || null,
+          });
+        }
+        return res;
+      }
       case 'PROPPATCH': {
         const target = await resolveDavTarget(c.env.DB, segments);
         if (target.kind === 'missing' || target.kind === 'missing_parent') {

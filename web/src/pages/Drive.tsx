@@ -48,8 +48,8 @@ import { api, getProbedEndpoints, type ProbedEndpoint } from '../api/client';
 import { AppShell, type NavSection } from '../components/AppShell';
 import { FileList, type SortField, type SortOrder } from '../components/FileList';
 import { FilePreviewModal } from '../components/FilePreviewModal';
-import { ShareModal } from '../components/ShareModal';
 import { OfflineDownloadDialog } from '../components/OfflineDownloadDialog';
+import { ShareModal, type ShareModalTarget } from '../components/ShareModal';
 import { UploadQueue } from '../components/UploadQueue';
 import { downloadSegmentedWithFailover } from '../download/downloader';
 import { useAppTheme } from '../theme/ThemeContext';
@@ -100,7 +100,7 @@ export function Drive({ onNavigate, onLoggedOut }: Props) {
   const [isDragging, setIsDragging] = useState(false);
   const dragCounterRef = useRef(0);
 
-  const [shareFile, setShareFile] = useState<FileItem | null>(null);
+  const [shareTarget, setShareTarget] = useState<ShareModalTarget | null>(null);
   const [previewFile, setPreviewFile] = useState<FileItem | null>(null);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [downloadNote, setDownloadNote] = useState('');
@@ -769,7 +769,8 @@ export function Drive({ onNavigate, onLoggedOut }: Props) {
               onDeleteFolder={(folder) => setDeleteTarget({ kind: 'folder', item: folder })}
               onPreviewFile={(file) => setPreviewFile(file)}
               onDownloadFile={(file) => void handleDownloadFile(file)}
-              onShareFile={(file) => setShareFile(file)}
+              onShareFolder={(folder) => setShareTarget({ type: 'folder', item: folder })}
+            onShareFile={(file) => setShareTarget({ type: 'file', item: file })}
               onRenameFile={(file) => {
                 setRenameTarget({ kind: 'file', item: file });
                 setRenameValue(file.name);
@@ -908,7 +909,7 @@ export function Drive({ onNavigate, onLoggedOut }: Props) {
       />
 
       {/* Share Modal */}
-      {shareFile && <ShareModal file={shareFile} onClose={() => setShareFile(null)} />}
+      {shareTarget && <ShareModal target={shareTarget} onClose={() => setShareTarget(null)} />}
 
       {/* Floating Upload Queue */}
       <OfflineDownloadDialog

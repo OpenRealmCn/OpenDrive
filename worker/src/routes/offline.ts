@@ -11,6 +11,7 @@ import {
   stepOfflineJob,
   type OfflineJobRow,
 } from '../utils/offline';
+import { audit } from '../utils/audit';
 import { recordQuotaDelta } from '../utils/quota';
 import { jsonError, jsonOk, sanitizeFilename } from '../utils/range';
 import { validateOfflineUrl } from '../utils/ssrf';
@@ -149,6 +150,7 @@ offlineRoutes.post('/', async (c) => {
     .filter((r): r is OfflineJobRow => Boolean(r))
     .map(rowToOfflineJobItem);
 
+  await audit(c, 'offline.create', createdIds.join(','), { count: createdIds.length, driverChoice });
   return jsonOk(c, { jobs }, 201);
 });
 
@@ -195,6 +197,7 @@ offlineRoutes.post('/:id/cancel', async (c) => {
     await abortOfflineJobResources(c.env, job);
   }
 
+  await audit(c, 'offline.cancel', id, { previousStatus: job.status });
   const updated = await c.env.DB.prepare('SELECT * FROM offline_jobs WHERE id = ?')
     .bind(id)
     .first<OfflineJobRow>();
@@ -253,5 +256,6 @@ offlineRoutes.delete('/:id', async (c) => {
     await abortOfflineJobResources(c.env, job);
   }
   await c.env.DB.prepare('DELETE FROM offline_jobs WHERE id = ?').bind(id).run();
+  await audit(c, 'offline.delete', id, { status: job.status });
   return jsonOk(c, { deleted: true });
 });

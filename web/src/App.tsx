@@ -26,7 +26,7 @@ function parseLocation(): RouteState {
   if (path === '/admin' || path.startsWith('/admin/')) {
     const params = new URLSearchParams(window.location.search);
     const t = params.get('tab');
-    const valid: AdminTabKey[] = ['overview', 'appearance', 'storage', 'endpoints', 'shares'];
+    const valid: AdminTabKey[] = ['overview', 'appearance', 'storage', 'endpoints', 'shares', 'security', 'audit', 'ops'];
     const tab = valid.includes(t as AdminTabKey) ? (t as AdminTabKey) : 'overview';
     return { kind: 'admin', tab };
   }

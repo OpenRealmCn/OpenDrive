@@ -13,6 +13,7 @@ import {
   sanitizeUploadConfig,
   setSetting,
 } from '../utils/quota';
+import { audit } from '../utils/audit';
 import { jsonError, jsonOk } from '../utils/range';
 
 export const adminRoutes = new Hono<{ Bindings: Env }>();
@@ -141,7 +142,10 @@ adminRoutes.put('/settings', async (c) => {
     }
   }
 
-  await recordQuotaDelta(c.env.DB, { workerRequests: 1 }).catch(() => {});
+  await Promise.all([
+    recordQuotaDelta(c.env.DB, { workerRequests: 1 }).catch(() => {}),
+    audit(c, 'settings.update', 'admin_settings', { keys: Object.keys(body) }),
+  ]);
   const status = await buildQuotaStatus(c.env);
   return jsonOk(c, status);
 });

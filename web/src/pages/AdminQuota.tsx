@@ -65,13 +65,20 @@ import useMediaQuery from '@mui/material/useMediaQuery';
 import { useTheme } from '@mui/material/styles';
 import { useCallback, useEffect, useState } from 'react';
 import { api, probeSingleEndpoint, type ProbedEndpoint } from '../api/client';
+import BackupOutlinedIcon from '@mui/icons-material/BackupOutlined';
+import HistoryOutlinedIcon from '@mui/icons-material/HistoryOutlined';
+import LinkIcon from '@mui/icons-material/Link';
+import { AdminAuditPanel } from '../components/AdminAuditPanel';
+import { AdminOpsPanel } from '../components/AdminOpsPanel';
+import { AdminSecurityPanel } from '../components/AdminSecurityPanel';
+import { AdminSharesPanel } from '../components/AdminSharesPanel';
 import { AppShell, type NavSection } from '../components/AppShell';
 import { WebDavSettingsCard } from '../components/WebDavSettingsCard';
 import { formatBytes } from '../download/downloader';
 import { THEME_PRESETS } from '../theme/cloudreveTheme';
 import { DEFAULT_SITE_CONFIG, useAppTheme } from '../theme/ThemeContext';
 
-export type AdminTabKey = 'overview' | 'appearance' | 'storage' | 'endpoints' | 'shares';
+export type AdminTabKey = 'overview' | 'appearance' | 'storage' | 'endpoints' | 'shares' | 'security' | 'audit' | 'ops';
 
 interface Props {
   initialTab?: AdminTabKey;
@@ -522,9 +529,27 @@ export function AdminQuota({ initialTab = 'overview', onNavigate, onLoggedOut }:
                 />
                 <Tab
                   value="shares"
+                  icon={<LinkIcon fontSize="small" />}
+                  iconPosition="start"
+                  label="分享管理"
+                />
+                <Tab
+                  value="security"
                   icon={<SecurityOutlinedIcon fontSize="small" />}
                   iconPosition="start"
-                  label="分享与安全"
+                  label="安全与登录"
+                />
+                <Tab
+                  value="audit"
+                  icon={<HistoryOutlinedIcon fontSize="small" />}
+                  iconPosition="start"
+                  label="审计日志"
+                />
+                <Tab
+                  value="ops"
+                  icon={<BackupOutlinedIcon fontSize="small" />}
+                  iconPosition="start"
+                  label="备份与告警"
                 />
               </Tabs>
             </Paper>
@@ -1214,96 +1239,7 @@ export function AdminQuota({ initialTab = 'overview', onNavigate, onLoggedOut }:
                     </CardContent>
                   </Card>
 
-                  <Card>
-                    <CardContent sx={{ p: 2.5 }}>
-                      <Typography variant="subtitle1" sx={{ mb: 1.5 }}>
-                        有效分享链接 ({shares.length})
-                      </Typography>
-                      {shares.length === 0 ? (
-                        <Typography variant="body2" color="text.secondary" sx={{ py: 3, textAlign: 'center' }}>
-                          暂无外链分享，可在文件列表中点击分享图标创建
-                        </Typography>
-                      ) : (
-                        <TableContainer>
-                          <Table size="small">
-                            <TableHead>
-                              <TableRow>
-                                <TableCell>文件</TableCell>
-                                <TableCell>提取码</TableCell>
-                                <TableCell>下载次数</TableCell>
-                                <TableCell>有效期</TableCell>
-                                <TableCell align="right">操作</TableCell>
-                              </TableRow>
-                            </TableHead>
-                            <TableBody>
-                              {shares.map((sh) => {
-                                const expired = Boolean(sh.expiresAt && sh.expiresAt <= Date.now());
-                                return (
-                                  <TableRow key={sh.token} hover>
-                                    <TableCell>
-                                      <Typography variant="body2" noWrap sx={{ maxWidth: 220, fontWeight: 500 }}>
-                                        {sh.fileName || sh.fileId}
-                                      </Typography>
-                                      <Typography variant="caption" color="text.secondary">
-                                        /s/{sh.token}
-                                      </Typography>
-                                    </TableCell>
-                                    <TableCell>
-                                      <Chip
-                                        size="small"
-                                        label={sh.hasPassword ? '需提取码' : '公开'}
-                                        color={sh.hasPassword ? 'primary' : 'default'}
-                                        variant="outlined"
-                                        sx={{ height: 22 }}
-                                      />
-                                    </TableCell>
-                                    <TableCell>
-                                      <Typography variant="body2">
-                                        {sh.downloadCount}
-                                        {sh.maxDownloads ? ` / ${sh.maxDownloads}` : ''}
-                                      </Typography>
-                                    </TableCell>
-                                    <TableCell>
-                                      <Typography
-                                        variant="caption"
-                                        color={expired ? 'error.main' : 'text.secondary'}
-                                      >
-                                        {sh.expiresAt
-                                          ? expired
-                                            ? '已过期'
-                                            : new Date(sh.expiresAt).toLocaleDateString('zh-CN')
-                                          : '永久有效'}
-                                      </Typography>
-                                    </TableCell>
-                                    <TableCell align="right">
-                                      <Tooltip title={copiedToken === sh.token ? '已复制' : '复制链接'}>
-                                        <IconButton size="small" onClick={() => void copyShareUrl(sh)}>
-                                          {copiedToken === sh.token ? (
-                                            <CheckIcon fontSize="small" color="success" />
-                                          ) : (
-                                            <ContentCopyIcon fontSize="small" />
-                                          )}
-                                        </IconButton>
-                                      </Tooltip>
-                                      <Tooltip title="撤销分享">
-                                        <IconButton
-                                          size="small"
-                                          color="error"
-                                          onClick={() => setRevokeTarget(sh)}
-                                        >
-                                          <DeleteOutlineIcon fontSize="small" />
-                                        </IconButton>
-                                      </Tooltip>
-                                    </TableCell>
-                                  </TableRow>
-                                );
-                              })}
-                            </TableBody>
-                          </Table>
-                        </TableContainer>
-                      )}
-                    </CardContent>
-                  </Card>
+                  <AdminSharesPanel onNotify={(msg) => setSnack(msg)} />
 
                   <Card>
                     <CardContent sx={{ p: 2.5 }}>
@@ -1330,6 +1266,15 @@ export function AdminQuota({ initialTab = 'overview', onNavigate, onLoggedOut }:
                   </Card>
                 </Stack>
               )}
+
+              {/* TAB 6: Security (TOTP & Passkeys) */}
+              {tab === 'security' && <AdminSecurityPanel onNotify={(msg) => setSnack(msg)} />}
+
+              {/* TAB 7: Audit Logs */}
+              {tab === 'audit' && <AdminAuditPanel onNotify={(msg) => setSnack(msg)} />}
+
+              {/* TAB 8: Backups & Alerts */}
+              {tab === 'ops' && <AdminOpsPanel onNotify={(msg) => setSnack(msg)} />}
             </Box>
           </Box>
         )}

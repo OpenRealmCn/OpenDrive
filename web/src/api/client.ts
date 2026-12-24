@@ -1,5 +1,14 @@
 import type {
+  AlertConfig,
   AdminSettingsPayload,
+  AuditLogListResult,
+  BackupItem,
+  BackupListResult,
+  PasskeyItem,
+  PublicShareBrowseResult,
+  SecurityStatus,
+  ShareStatsResponse,
+  ShareTargetType,
   ApiResponse,
   DownloadEndpoint,
   DownloadUrlResponse,
@@ -73,11 +82,30 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
 
 export const api = {
   auth: {
-    me: () => apiFetch<{ authenticated: boolean }>('/api/auth/me'),
+    me: () => apiFetch<{ authenticated: boolean; hasPasskeys?: boolean }>('/api/auth/me'),
     login: (password: string) =>
-      apiFetch<{ authenticated: boolean; expiresAt: number }>('/api/auth/login', {
+      apiFetch<{
+        authenticated: boolean;
+        requires2fa?: boolean;
+        pendingToken?: string;
+        expiresAt: number;
+      }>('/api/auth/login', {
         method: 'POST',
         body: JSON.stringify({ password }),
+      }),
+    login2fa: (pendingToken: string, code: string) =>
+      apiFetch<{ authenticated: boolean; expiresAt: number; method?: string }>('/api/auth/login/2fa', {
+        method: 'POST',
+        body: JSON.stringify({ pendingToken, code }),
+      }),
+    passkeyOptions: () =>
+      apiFetch<{ challengeId: string; options: unknown }>('/api/auth/passkey/options', {
+        method: 'POST',
+      }),
+    passkeyVerify: (challengeId: string, response: unknown) =>
+      apiFetch<{ authenticated: boolean; expiresAt: number; method?: string }>('/api/auth/passkey/verify', {
+        method: 'POST',
+        body: JSON.stringify({ challengeId, response }),
       }),
     logout: (all = false) =>
       apiFetch<{ loggedOut: boolean }>(`/api/auth/logout${all ? '?all=1' : ''}`, {
@@ -167,34 +195,181 @@ export const api = {
   },
   shares: {
     create: (payload: {
-      fileId: string;
+      fileId?: string;
+      folderId?: string;
+      targetType?: ShareTargetType;
       password?: string | null;
       expiresInSec?: number | null;
+      expiresAt?: number | null;
       maxDownloads?: number | null;
+      enabled?: boolean;
     }) =>
       apiFetch<ShareItem>('/api/shares', {
         method: 'POST',
         body: JSON.stringify(payload),
       }),
     list: () => apiFetch<{ shares: ShareItem[] }>('/api/shares'),
+    update: (
+      token: string,
+      payload: {
+        enabled?: boolean;
+        password?: string | null;
+        expiresInSec?: number | null;
+        expiresAt?: number | null;
+        maxDownloads?: number | null;
+      }
+    ) =>
+      apiFetch<ShareItem>(`/api/shares/${encodeURIComponent(token)}`, {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }),
+    stats: (token: string, days = 14) =>
+      apiFetch<ShareStatsResponse>(`/api/shares/${encodeURIComponent(token)}/stats?days=${days}`),
     revoke: (token: string) =>
       apiFetch<{ revoked: boolean }>(`/api/shares/${encodeURIComponent(token)}`, {
         method: 'DELETE',
       }),
-    publicInfo: (token: string) =>
-      apiFetch<PublicShareInfo>(`/api/s/${encodeURIComponent(token)}`),
+    publicInfo: (token: string, track = true) =>
+      apiFetch<PublicShareInfo>(`/api/s/${encodeURIComponent(token)}${track ? '' : '?track=0'}`),
     publicVerify: (token: string, password: string) =>
-      apiFetch<{ verified: boolean }>(`/api/s/${encodeURIComponent(token)}/verify`, {
-        method: 'POST',
-        body: JSON.stringify({ password }),
-      }),
+      apiFetch<{ verified: boolean; unlockToken?: string }>(
+        `/api/s/${encodeURIComponent(token)}/verify`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ password }),
+        }
+      ),
+    publicBrowse: (
+      token: string,
+      params: {
+        path?: string;
+        folderId?: string;
+        sort?: 'name' | 'size' | 'updatedAt';
+        order?: 'asc' | 'desc';
+        page?: number;
+        limit?: number;
+      } = {}
+    ) => {
+      const qs = new URLSearchParams();
+      if (params.path) qs.set('path', params.path);
+      if (params.folderId) qs.set('folderId', params.folderId);
+      if (params.sort) qs.set('sort', params.sort);
+      if (params.order) qs.set('order', params.order);
+      if (params.page) qs.set('page', String(params.page));
+      if (params.limit) qs.set('limit', String(params.limit));
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      return apiFetch<PublicShareBrowseResult>(
+        `/api/s/${encodeURIComponent(token)}/browse${suffix}`
+      );
+    },
     publicDownloadUrl: (
       token: string,
-      payload: { endpointId?: string; inline?: boolean } = {}
+      payload: { fileId?: string; endpointId?: string; inline?: boolean } = {}
     ) =>
       apiFetch<DownloadUrlResponse>(`/api/s/${encodeURIComponent(token)}/download-url`, {
         method: 'POST',
         body: JSON.stringify(payload),
+      }),
+  },
+  security: {
+    status: () => apiFetch<SecurityStatus>('/api/admin/security/status'),
+    totpSetup: () =>
+      apiFetch<{ secret: string; otpauthUri: string; setupToken: string; expiresAt: number }>(
+        '/api/admin/security/totp/setup',
+        { method: 'POST' }
+      ),
+    totpEnable: (setupToken: string, code: string) =>
+      apiFetch<{ enabled: boolean; recoveryCodes: string[] }>('/api/admin/security/totp/enable', {
+        method: 'POST',
+        body: JSON.stringify({ setupToken, code }),
+      }),
+    totpDisable: (password: string, code: string) =>
+      apiFetch<{ disabled: boolean }>('/api/admin/security/totp/disable', {
+        method: 'POST',
+        body: JSON.stringify({ password, code }),
+      }),
+    passkeyRegisterOptions: () =>
+      apiFetch<{ challengeId: string; options: unknown }>(
+        '/api/admin/security/passkeys/register/options',
+        { method: 'POST' }
+      ),
+    passkeyRegisterVerify: (challengeId: string, name: string, response: unknown) =>
+      apiFetch<{ passkey: PasskeyItem }>('/api/admin/security/passkeys/register/verify', {
+        method: 'POST',
+        body: JSON.stringify({ challengeId, name, response }),
+      }),
+    passkeyRename: (id: string, name: string) =>
+      apiFetch<{ id: string; name: string }>(
+        `/api/admin/security/passkeys/${encodeURIComponent(id)}`,
+        { method: 'PATCH', body: JSON.stringify({ name }) }
+      ),
+    passkeyDelete: (id: string) =>
+      apiFetch<{ deleted: boolean }>(`/api/admin/security/passkeys/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      }),
+  },
+  audit: {
+    list: (params: { action?: string; from?: string; to?: string; page?: number; limit?: number } = {}) => {
+      const qs = new URLSearchParams();
+      if (params.action) qs.set('action', params.action);
+      if (params.from) qs.set('from', params.from);
+      if (params.to) qs.set('to', params.to);
+      if (params.page) qs.set('page', String(params.page));
+      if (params.limit) qs.set('limit', String(params.limit));
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      return apiFetch<AuditLogListResult>(`/api/admin/audit-logs${suffix}`);
+    },
+    exportUrl: (params: { action?: string; from?: string; to?: string } = {}) => {
+      const qs = new URLSearchParams();
+      if (params.action) qs.set('action', params.action);
+      if (params.from) qs.set('from', params.from);
+      if (params.to) qs.set('to', params.to);
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      return `${API_BASE}/api/admin/audit-logs/export${suffix}`;
+    },
+    updateConfig: (retentionDays: number) =>
+      apiFetch<{ retentionDays: number }>('/api/admin/audit-logs/config', {
+        method: 'PATCH',
+        body: JSON.stringify({ retentionDays }),
+      }),
+  },
+  backups: {
+    list: () => apiFetch<BackupListResult>('/api/admin/backups'),
+    create: () =>
+      apiFetch<{ backup: BackupItem; pruned: number }>('/api/admin/backups', {
+        method: 'POST',
+      }),
+    updateConfig: (retentionCount: number) =>
+      apiFetch<{ retentionCount: number }>('/api/admin/backups/config', {
+        method: 'PATCH',
+        body: JSON.stringify({ retentionCount }),
+      }),
+    downloadUrl: (name: string) =>
+      `${API_BASE}/api/admin/backups/${encodeURIComponent(name)}/download`,
+    restore: (name: string) =>
+      apiFetch<{ restored: boolean; name: string; restoredTables: number; restoredRows: number }>(
+        `/api/admin/backups/${encodeURIComponent(name)}/restore`,
+        { method: 'POST', body: JSON.stringify({ confirm: 'RESTORE' }) }
+      ),
+    delete: (name: string) =>
+      apiFetch<{ deleted: boolean }>(`/api/admin/backups/${encodeURIComponent(name)}`, {
+        method: 'DELETE',
+      }),
+  },
+  alerts: {
+    getConfig: () =>
+      apiFetch<{ config: AlertConfig; hasBotToken: boolean; defaultChannelIdConfigured: boolean }>(
+        '/api/admin/alerts/config'
+      ),
+    updateConfig: (patch: Partial<AlertConfig>) =>
+      apiFetch<{ config: AlertConfig }>('/api/admin/alerts/config', {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      }),
+    sendTest: (chatId?: string) =>
+      apiFetch<{ sent: boolean; chatId?: string }>('/api/admin/alerts/test', {
+        method: 'POST',
+        body: JSON.stringify({ chatId }),
       }),
   },
   admin: {

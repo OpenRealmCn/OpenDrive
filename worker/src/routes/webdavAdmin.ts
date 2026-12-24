@@ -2,6 +2,7 @@ import type { WebDavUpdatePayload } from '@shared/types';
 import { Hono } from 'hono';
 import type { Env } from '../env';
 import { requireAdmin } from '../middleware/auth';
+import { audit } from '../utils/audit';
 import { recordQuotaDelta } from '../utils/quota';
 import { jsonError, jsonOk } from '../utils/range';
 import {
@@ -26,11 +27,13 @@ webdavAdminRoutes.put('/', async (c) => {
   }
   const config = await updateWebDavConfig(c.env.DB, body);
   await recordQuotaDelta(c.env.DB, { workerRequests: 1 }).catch(() => {});
+  await audit(c, 'webdav.config_update', null, { enabled: config.enabled, readOnly: config.readOnly, username: config.username });
   return jsonOk(c, config);
 });
 
 webdavAdminRoutes.post('/reset-password', async (c) => {
   const res = await resetWebDavPassword(c.env.DB);
   await recordQuotaDelta(c.env.DB, { workerRequests: 1 }).catch(() => {});
+  await audit(c, 'webdav.password_reset', null, { username: res.config.username });
   return jsonOk(c, res);
 });
