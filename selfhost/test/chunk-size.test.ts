@@ -190,4 +190,129 @@ describe('automatic upload chunk size and resume', () => {
     );
     expect(done.status).toBe(200);
   });
+
+  it('does not resume a same-name same-size session when the SHA-256 differs', async () => {
+    const { runtime, cookie } = await setup();
+    await runtime.fetch(
+      new Request(BASE + '/api/admin/settings', {
+        method: 'PUT',
+        headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ uploadConfig: { proxyConcurrency: 8 } }),
+      })
+    );
+
+    const contentA = Buffer.alloc(Math.floor(20 * MIB), 1);
+    const contentB = Buffer.alloc(Math.floor(20 * MIB), 2);
+    const shaA = crypto.createHash('sha256').update(contentA).digest('hex');
+    const shaB = crypto.createHash('sha256').update(contentB).digest('hex');
+
+    const initARes = await runtime.fetch(
+      new Request(BASE + '/api/uploads/init', {
+        method: 'POST',
+        headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'same-name.bin',
+          size: contentA.length,
+          mime: 'application/octet-stream',
+          sha256: shaA,
+        }),
+      })
+    );
+    expect(initARes.status).toBe(201);
+    const initA = await jsonOf<{ sessionId: string; chunkSize: number }>(initARes);
+    const putA = await runtime.fetch(
+      new Request(BASE + `/api/uploads/${initA.sessionId}/chunks/0`, {
+        method: 'PUT',
+        headers: { Cookie: cookie, 'Content-Type': 'application/octet-stream' },
+        body: contentA.subarray(0, initA.chunkSize),
+      })
+    );
+    expect(putA.status).toBe(200);
+
+    const initBRes = await runtime.fetch(
+      new Request(BASE + '/api/uploads/init', {
+        method: 'POST',
+        headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'same-name.bin',
+          size: contentB.length,
+          mime: 'application/octet-stream',
+          sha256: shaB,
+        }),
+      })
+    );
+    expect(initBRes.status).toBe(201);
+    const initB = await jsonOf<{ sessionId: string; resumed?: boolean; fileId: string }>(initBRes);
+    expect(initB.resumed).not.toBe(true);
+    expect(initB.sessionId).not.toBe(initA.sessionId);
+
+    const statusA = await runtime.fetch(
+      new Request(BASE + `/api/uploads/${initA.sessionId}`, {
+        headers: { Cookie: cookie },
+      })
+    );
+    expect(statusA.status).toBe(200);
+    const partsA = await jsonOf<{ uploadedParts: Array<{ partNumber: number }> }>(statusA);
+    expect(partsA.uploadedParts.map((p) => p.partNumber)).toEqual([0]);
+  });
+
+  it('rejects a chunk body larger than the session chunk size', async () => {
+    const { runtime, cookie } = await setup();
+    await runtime.fetch(
+      new Request(BASE + '/api/admin/settings', {
+        method: 'PUT',
+        headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ uploadConfig: { proxyConcurrency: 8 } }),
+      })
+    );
+
+    const content = Buffer.alloc(Math.floor(20 * MIB), 4);
+    const sha256 = crypto.createHash('sha256').update(content).digest('hex');
+    const initRes = await runtime.fetch(
+      new Request(BASE + '/api/uploads/init', {
+        method: 'POST',
+        headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'oversize-chunk.bin',
+          size: content.length,
+          mime: 'application/octet-stream',
+          sha256,
+        }),
+      })
+    );
+    expect(initRes.status).toBe(201);
+    const init = await jsonOf<{ sessionId: string; chunkSize: number }>(initRes);
+    expect(init.chunkSize).toBe(8 * MIB);
+
+    const oversized = Buffer.alloc(init.chunkSize + 1024, 5);
+    const put = await runtime.fetch(
+      new Request(BASE + `/api/uploads/${init.sessionId}/chunks/0`, {
+        method: 'PUT',
+        headers: {
+          Cookie: cookie,
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': String(oversized.length),
+        },
+        body: oversized,
+      })
+    );
+    expect(put.status).toBe(413);
+
+    const putNoLength = await runtime.fetch(
+      new Request(BASE + `/api/uploads/${init.sessionId}/chunks/0`, {
+        method: 'PUT',
+        headers: { Cookie: cookie, 'Content-Type': 'application/octet-stream' },
+        body: oversized,
+      })
+    );
+    expect(putNoLength.status).toBe(413);
+
+    const statusRes = await runtime.fetch(
+      new Request(BASE + `/api/uploads/${init.sessionId}`, {
+        headers: { Cookie: cookie },
+      })
+    );
+    const status = await jsonOf<{ uploadedParts: Array<{ partNumber: number }> }>(statusRes);
+    expect(status.uploadedParts).toEqual([]);
+  });
 });

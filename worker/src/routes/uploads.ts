@@ -92,6 +92,8 @@ async function findResumableUploadSession(
 ): Promise<(UploadSessionRow & { file_name: string }) | null> {
   const now = Date.now();
   if (input.sha256) {
+    // A request that carries a content hash may only resume a session with the same hash.
+    // Falling back to name+size would splice a different file into the unfinished session.
     const byHash = input.folderId
       ? await db
           .prepare(
@@ -115,7 +117,7 @@ async function findResumableUploadSession(
           )
           .bind(input.size, input.sha256, now, input.driver, input.storageId)
           .first<UploadSessionRow & { file_name: string }>();
-    if (byHash) return byHash;
+    return byHash ?? null;
   }
 
   const byName = input.folderId
@@ -748,9 +750,23 @@ uploadRoutes.put('/:sessionId/chunks/:idx', async (c) => {
     contentLength = cl;
   }
 
-  const remainingBytes = Math.max(0, session.total_size - idx * session.chunk_size);
-  const expectedChunkBytes = Math.min(session.chunk_size || remainingBytes, remainingBytes || session.chunk_size);
-  const reserveBytes = Math.min(maxAllowedChunk, contentLength ?? expectedChunkBytes ?? maxAllowedChunk);
+  const remainingBytes = Math.max(0, session.total_size - idx * Math.max(session.chunk_size, 0));
+  const expectedChunkBytes =
+    session.chunk_size > 0
+      ? Math.min(session.chunk_size, remainingBytes || session.chunk_size)
+      : remainingBytes;
+  const maxChunkBytes = Math.min(maxAllowedChunk, expectedChunkBytes > 0 ? expectedChunkBytes : maxAllowedChunk);
+  if (contentLength !== undefined && contentLength > maxChunkBytes) {
+    await c.req.raw.body?.cancel().catch(() => {});
+    return jsonError(
+      c,
+      'CHUNK_TOO_LARGE',
+      `该分片大小必须为 ${maxChunkBytes} 字节，实际为 ${contentLength} 字节`,
+      413
+    );
+  }
+  // Without Content-Length the body may be as large as this session chunk; reserve that full size.
+  const reserveBytes = contentLength ?? maxChunkBytes;
   if (!tryAcquireChunkMemory(reserveBytes)) {
     await c.req.raw.body?.cancel().catch(() => {});
     c.header('Retry-After', '1');
@@ -765,23 +781,23 @@ uploadRoutes.put('/:sessionId/chunks/:idx', async (c) => {
   try {
     let bodyBuf: ArrayBuffer;
     try {
-      bodyBuf = await readBoundedArrayBuffer(c.req.raw.body, maxAllowedChunk, contentLength);
+      bodyBuf = await readBoundedArrayBuffer(c.req.raw.body, maxChunkBytes, contentLength);
     } catch (err) {
       if (err instanceof ChunkTooLargeError) {
         return jsonError(
           c,
           'CHUNK_TOO_LARGE',
-          `单片大小不得超过 ${Math.round(maxAllowedChunk / (1024 * 1024))} MiB (${maxAllowedChunk} 字节)`,
+          `该分片大小不得超过 ${maxChunkBytes} 字节`,
           413
         );
       }
       throw err;
     }
-    if (bodyBuf.byteLength <= 0 || bodyBuf.byteLength > maxAllowedChunk) {
+    if (bodyBuf.byteLength <= 0 || bodyBuf.byteLength !== maxChunkBytes) {
       return jsonError(
         c,
         'CHUNK_TOO_LARGE',
-        `单片大小无效或超过 ${Math.round(maxAllowedChunk / (1024 * 1024))} MiB (${maxAllowedChunk} 字节)`,
+        `该分片大小必须为 ${maxChunkBytes} 字节，实际为 ${bodyBuf.byteLength} 字节`,
         413
       );
     }
