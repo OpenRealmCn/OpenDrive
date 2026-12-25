@@ -604,7 +604,7 @@ export function AdminEndpointsPanel({
                 1. <strong>站点与源站</strong>：添加已备案加速域名，源站填写 OpenDrive 下载节点域名（HTTPS 443），开启「回源 Host」并设为下载节点域名。<br />
                 2. <strong>回源保护（必配）</strong>：在「规则 → 修改回源请求头」新增自定义请求头{' '}
                 <code>X-OpenDrive-Origin-Auth</code>（与本页填写的「回源共享密钥」一致）。<br />
-                3. <strong>缓存规则</strong>：匹配路径前缀 <code>/c/*</code>，缓存策略选择「遵循源站 Cache-Control」，<strong>缓存键忽略查询参数</strong>（或忽略鉴权参数 <code>auth_key</code>），避免每次签名破坏缓存命中。<br />
+                3. <strong>缓存规则</strong>：匹配路径前缀 <code>/c/*</code>，缓存策略选择「遵循源站 Cache-Control」，<strong>缓存键必须把鉴权参数排除在外</strong>：将缓存键设为「忽略查询参数」，或至少忽略鉴权参数 <code>auth_key</code>（Type A 的签名在 query 中）。否则每个新签名 URL 都会被视为不同的缓存键，导致缓存碎片化、几乎无法命中缓存。<br />
                 4. <strong>URL 鉴权</strong>：推荐使用 <strong>Type A</strong>（与阿里云经典 CDN 一致），通过 ESA 边缘函数模板配置相同的主鉴权密钥与有效时长（如 1800 秒）。注意：ESA 边缘函数模板的 Type B 使用 Unix 秒时间戳、Type C 带连字符分隔。<br />
                 5. <strong>分片回源（Range 回源）</strong>：在「规则 → 回源规则」开启「Range 分片回源」，大文件回源将按分片并发拉取并支持断点续传。<br />
                 6. <strong>预热/刷新 API（可选）</strong>：在 RAM 创建仅授权 <code>esa:PreloadCaches</code> 与 <code>esa:PurgeCaches</code> 的 AccessKey，并填入站点的数字 <code>SiteId</code>。
@@ -621,7 +621,7 @@ export function AdminEndpointsPanel({
                 1. <strong>站点与源站</strong>：在站点下添加加速域名，源站设为 OpenDrive 下载节点域名（HTTPS 443），回源 Host 头设为下载节点域名。<br />
                 2. <strong>回源保护（必配）</strong>：在「规则引擎」匹配 <code>URL Path 前缀为 /c/</code>，添加动作「修改回源 HTTP 请求头」，新增{' '}
                 <code>X-OpenDrive-Origin-Auth</code> = 本页「回源共享密钥」。<br />
-                3. <strong>缓存规则</strong>：规则引擎匹配 <code>/c/*</code>，开启「遵循源站缓存头」。EdgeOne Token 鉴权通过后会自动忽略鉴权参数计算缓存键；建议同时在「缓存键」中设为忽略全部查询参数。<br />
+                3. <strong>缓存规则</strong>：规则引擎匹配 <code>/c/*</code>，开启「遵循源站缓存头」。边缘侧必须把鉴权参数排除在缓存键之外：EdgeOne Token 鉴权通过后会自动忽略鉴权参数（默认 <code>sign</code>）计算缓存键；仍建议在「缓存键」中显式设为忽略全部查询参数，避免鉴权参数进入缓存键造成缓存碎片化。<br />
                 4. <strong>Token 鉴权</strong>：规则引擎添加动作「Token 鉴权」，推荐选择 <strong>鉴权方式 A</strong>（或 D），填写与本页一致的主鉴权密钥、参数名（默认 <code>sign</code>）与有效时长（如 1800 秒）；支持配置备用密钥实现无感轮换。<br />
                 5. <strong>分片回源</strong>：在「站点加速 → 缓存配置」开启「分片回源」，提升大文件首次回源效率并支持 206 Range 下载。<br />
                 6. <strong>预热/刷新 API（可选）</strong>：在 CAM 创建仅授权 <code>teo:CreatePrefetchTask</code> 与 <code>teo:CreatePurgeTask</code> 的 SecretId/SecretKey，并填入 <code>ZoneId</code>（如 <code>zone-xxxx</code>）。

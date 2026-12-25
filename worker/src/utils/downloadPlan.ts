@@ -105,7 +105,8 @@ export async function buildDownloadPlan(
     (options.endpointId ? available.find((e) => e.id === options.endpointId) : undefined) ??
     available[0];
 
-  if (chosenEp && isCdnAdapterType(chosenEp.type)) {
+  // Share visitors never get reusable CDN-authenticated URLs (see issueDownloadUrlForFile).
+  if (!options.shareToken && chosenEp && isCdnAdapterType(chosenEp.type)) {
     const { signedUrl, expiresAt: cdnExpiresAt } = await buildSignedCdnUrlForFile(env, chosenEp, file);
     const cdnSegments: DownloadPlanSegment[] = [];
     if (file.size === 0) {

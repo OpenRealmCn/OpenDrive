@@ -30,14 +30,22 @@ export const cdnOriginRoutes = new Hono<{ Bindings: Env }>();
 
 const DEFAULT_CACHE_TTL_SEC = 30 * 24 * 3600; // 30 days (content-addressed immutable)
 
-function timingSafeEqualStr(a: string, b: string): boolean {
+/**
+ * Constant-time string comparison that does not return early on length mismatch.
+ * Both inputs are hashed with SHA-256 first, so the compared buffers always have the
+ * same length and the loop always runs over 32 bytes regardless of input lengths.
+ */
+async function timingSafeEqualStr(a: string, b: string): Promise<boolean> {
   const enc = new TextEncoder();
-  const ab = enc.encode(a);
-  const bb = enc.encode(b);
-  if (ab.length !== bb.length) return false;
+  const [ab, bb] = await Promise.all([
+    crypto.subtle.digest('SHA-256', enc.encode(a)),
+    crypto.subtle.digest('SHA-256', enc.encode(b)),
+  ]);
+  const ah = new Uint8Array(ab);
+  const bh = new Uint8Array(bb);
   let diff = 0;
-  for (let i = 0; i < ab.length; i++) {
-    diff |= ab[i]! ^ bb[i]!;
+  for (let i = 0; i < ah.length; i++) {
+    diff |= ah[i]! ^ bh[i]!;
   }
   return diff === 0;
 }
@@ -58,7 +66,7 @@ async function matchOriginAuthEndpoint(
 
     const secrets = await loadEndpointSecrets(env, ep.id);
     if (!secrets.originAuthSecret) continue;
-    if (!timingSafeEqualStr(provided, secrets.originAuthSecret)) continue;
+    if (!(await timingSafeEqualStr(provided, secrets.originAuthSecret))) continue;
 
     // Verify path matches this endpoint's configured cachePathPrefix:
     // <prefix>/<fileId>/<version>/<encodedFilename>

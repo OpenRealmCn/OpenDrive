@@ -204,9 +204,15 @@ export async function issueDownloadUrlForFile(
     (opts.endpointId ? available.find((e) => e.id === opts.endpointId) : undefined) ??
     available[0];
 
+  // Share visitors must never receive a reusable CDN-authenticated URL: the CDN edge
+  // serves repeat downloads (and cached hits) without re-checking the share, which would
+  // bypass max_downloads and revocation. Share attachment downloads therefore fall back
+  // to the Worker-proxied /d/ path, which re-validates the share on every request.
+  const isShareVisitor = Boolean(opts.shareToken) && !opts.inline;
+
   // If a CDN adapter node (ESA / EdgeOne / cdn-custom) is selected for attachment downloads,
   // issue a cacheable CDN-authenticated URL directly.
-  if (!opts.inline && chosen && isCdnAdapterType(chosen.type)) {
+  if (!opts.inline && !isShareVisitor && chosen && isCdnAdapterType(chosen.type)) {
     const { signedUrl, expiresAt } = await buildSignedCdnUrlForFile(env, chosen, file);
     await recordQuotaDelta(env.DB, { workerRequests: 1 }).catch(() => {});
     return {
@@ -223,7 +229,7 @@ export async function issueDownloadUrlForFile(
     };
   }
 
-  if (file.driver === 'r2' && !isTruthyEnv(env.LOCAL_STORAGE) && !highRisk) {
+  if (file.driver === 'r2' && !isTruthyEnv(env.LOCAL_STORAGE) && !highRisk && !isShareVisitor) {
     const r2Mode = await getEffectiveR2DownloadMode(env);
     if (r2Mode === 'presigned') {
       const driver = await getDriverForFile(env, file);
@@ -253,8 +259,14 @@ export async function issueDownloadUrlForFile(
 
   // Proxy download mode (Telegram always, or R2 when R2_DOWNLOAD_MODE=proxy)
 
+  // For share visitors, never point the proxied /d/ URL at a CDN adapter domain.
+  const proxyEndpoint =
+    isShareVisitor && chosen && isCdnAdapterType(chosen.type)
+      ? available.find((e) => !isCdnAdapterType(e.type))
+      : chosen;
+
   const baseUrl = (
-    chosen?.baseUrl ||
+    proxyEndpoint?.baseUrl ||
     env.DEFAULT_DL_ORIGIN ||
     opts.fallbackOrigin ||
     ''
@@ -264,7 +276,7 @@ export async function issueDownloadUrlForFile(
     throw new Error("DOWNLOAD_SIGN_SECRET 未配置");
   }
 
-  const epId = chosen?.id;
+  const epId = proxyEndpoint?.id;
   const sig = await signDownloadParams(env.DOWNLOAD_SIGN_SECRET, {
     fileId: file.id,
     exp,

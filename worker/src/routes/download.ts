@@ -531,7 +531,7 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', downloadRateLimit, async (c) => {
   let isPublicUnprotectedShare = false;
   if (shareToken) {
     const share = await c.env.DB.prepare(
-      `SELECT token, file_id, folder_id, target_type, password_hash, expires_at, revoked_at
+      `SELECT token, file_id, folder_id, target_type, password_hash, expires_at, revoked_at, enabled
        FROM shares WHERE token = ?`
     )
       .bind(shareToken)
@@ -543,6 +543,7 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', downloadRateLimit, async (c) => {
         password_hash: string | null;
         expires_at: number | null;
         revoked_at: number | null;
+        enabled: number | null;
       }>();
 
     let targetMatches = false;
@@ -560,6 +561,7 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', downloadRateLimit, async (c) => {
       !share ||
       !targetMatches ||
       share.revoked_at !== null ||
+      share.enabled === 0 ||
       (share.expires_at !== null && share.expires_at <= Date.now())
     ) {
       return jsonError(c, 'SHARE_INVALID', '该分享已失效或被撤销', 403);

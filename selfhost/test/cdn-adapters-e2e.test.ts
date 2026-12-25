@@ -412,8 +412,15 @@ describe('ESA & EdgeOne CDN Adapters (selfhost E2E with CDN simulator)', () => {
       false
     );
     expect(shareDl1.status).toBe(200);
-    expect(shareDl1.body.data.mode).toBe('cdn');
-    const esaResp = await fetch(shareDl1.body.data.url);
+    // Review-6 fix: share visitors never receive reusable CDN-authenticated URLs;
+    // they fall back to the Worker-proxied path which re-validates the share.
+    expect(shareDl1.body.data.mode).toBe('proxy');
+    expect(String(shareDl1.body.data.url)).not.toContain(cdnBase);
+    expect(String(shareDl1.body.data.url)).toContain('share=');
+    const shareUrl = new URL(shareDl1.body.data.url);
+    const esaResp = await runtime.fetch(
+      new Request('http://127.0.0.1:8787' + shareUrl.pathname + shareUrl.search)
+    );
     expect(esaResp.status).toBe(200);
     expect(sha256(Buffer.from(await esaResp.arrayBuffer()))).toBe(payloadSha);
 
