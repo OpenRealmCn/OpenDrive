@@ -7,6 +7,7 @@ import {
   type UploadDriverChoice,
 } from '@shared/types';
 import { API_BASE, api, ApiClientError } from '../api/client';
+import { uploadChoiceFields } from '../components/UploadChoiceSelect';
 import { hashBlobInWorker, hashFileInWorker } from './hasher';
 import {
   computeBackoffMs,
@@ -498,7 +499,7 @@ export async function runFileUpload(opts: {
           size: file.size,
           mime: file.type || 'application/octet-stream',
           sha256: fullFileSha256!,
-          driver: driverChoice,
+          ...uploadChoiceFields(driverChoice),
             }),
           signal,
           onUpdate,
@@ -530,7 +531,7 @@ export async function runFileUpload(opts: {
       size: file.size,
       mime: file.type || 'application/octet-stream',
       sha256: fullFileSha256!,
-      driver: driverChoice,
+      ...uploadChoiceFields(driverChoice),
         }),
       signal,
       onUpdate,

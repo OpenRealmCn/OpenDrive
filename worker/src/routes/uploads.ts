@@ -21,6 +21,7 @@ import {
   selectUploadDriverV2,
   StorageQuotaError,
 } from '../drivers/router';
+import { enforceUploadChoice, UploadChoiceError } from '../drivers/uploadChoice';
 import { resolveUniqueFileName } from '../utils/filename';
 import { deleteTelegramMessage, parseTelegramBotPool, resolveBotForMeta, TelegramRateLimitError } from '../drivers/telegram';
 import { isTruthyEnv, type Env } from '../env';
@@ -156,9 +157,20 @@ uploadRoutes.post('/precheck', async (c) => {
     typeof body?.mime === 'string' && body.mime.trim() !== ''
       ? body.mime.trim().slice(0, 128)
       : 'application/octet-stream';
-  const requestedDriver: UploadDriverChoice =
+  let requestedDriver: UploadDriverChoice =
     typeof body?.driver === 'string' && body.driver.trim() ? body.driver.trim() : 'auto';
-  const storageId = typeof body?.storageId === 'string' && body.storageId.trim() ? body.storageId.trim() : undefined;
+  let storageId = typeof body?.storageId === 'string' && body.storageId.trim() ? body.storageId.trim() : undefined;
+  try {
+    const enforced = await enforceUploadChoice(c.env, body ?? {});
+    requestedDriver = enforced.requested ?? requestedDriver;
+    storageId = enforced.storageId ?? (enforced.routeId ? undefined : storageId);
+    if (enforced.routeId) requestedDriver = 'auto';
+  } catch (err) {
+    if (err instanceof UploadChoiceError) {
+      return jsonError(c, err.code, err.message, err.status);
+    }
+    throw err;
+  }
 
   const matchedFile = await tryInstantUpload(c.env, {
     folderId,
@@ -228,10 +240,29 @@ uploadRoutes.post('/init', async (c) => {
     }
   }
 
-  const requestedDriver: UploadDriverChoice =
+  let requestedDriver: UploadDriverChoice =
     typeof body?.driver === 'string' && body.driver.trim() ? body.driver.trim() : 'auto';
-  const requestedStorageId =
+  let requestedStorageId: string | undefined =
     typeof body?.storageId === 'string' && body.storageId.trim() ? body.storageId.trim() : undefined;
+  let requestedRouteId: string | undefined;
+  try {
+    const enforced = await enforceUploadChoice(c.env, body ?? {});
+    requestedRouteId = enforced.routeId;
+    if (enforced.storageId) {
+      requestedStorageId = enforced.storageId;
+    } else if (enforced.routeId) {
+      requestedStorageId = undefined;
+      requestedDriver = 'auto';
+    } else if (enforced.requested) {
+      requestedDriver = enforced.requested;
+      if (!requestedStorageId || enforced.requested === 'auto') requestedStorageId = undefined;
+    }
+  } catch (err) {
+    if (err instanceof UploadChoiceError) {
+      return jsonError(c, err.code, err.message, err.status);
+    }
+    throw err;
+  }
 
   if (sha256) {
     const uploadConfig = await getUploadConfig(c.env.DB);
@@ -271,6 +302,7 @@ uploadRoutes.post('/init', async (c) => {
     driver = await selectUploadDriverV2(c.env, {
       requested: requestedDriver,
       storageId: requestedStorageId,
+      routeId: requestedRouteId,
       totalSize: size,
       mime,
       fileName: name,

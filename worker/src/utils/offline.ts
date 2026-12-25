@@ -444,7 +444,17 @@ export async function stepOfflineJob(
 
       let driver;
       try {
-        driver = await selectUploadDriverV2(env, { requested: job.driver_choice, totalSize: probe.totalBytes ?? 0, mime: probe.mime, fileName: job.file_name || probe.fileName, folderId: job.folder_id });
+        driver = await selectUploadDriverV2(env, {
+          ...(job.driver_choice?.startsWith('storage:')
+            ? { storageId: job.driver_choice.slice(8) }
+            : job.driver_choice?.startsWith('rule:')
+              ? { routeId: job.driver_choice.slice(5) }
+              : { requested: job.driver_choice }),
+          totalSize: probe.totalBytes ?? 0,
+          mime: probe.mime,
+          fileName: job.file_name || probe.fileName,
+          folderId: job.folder_id,
+        });
       } catch (err) {
         if (err instanceof StorageQuotaError) {
           const failed = await failJob(env, job, err.message);
