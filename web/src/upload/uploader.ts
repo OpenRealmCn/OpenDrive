@@ -1,6 +1,7 @@
 import {
   DEFAULT_UPLOAD_CONFIG,
   R2_MAX_SIGN_PARTS,
+  recommendedProxyUploadConcurrency,
   type DriverId,
   type FileItem,
   type UploadConfig,
@@ -37,6 +38,8 @@ interface PersistedUploadSession {
   mode: 'direct-single' | 'direct-multipart' | 'proxy-chunk';
   chunkSize: number;
   chunkCount: number;
+  recommendedConcurrency?: number;
+  uploadedChunkIndices?: number[];
   expiresAt: number;
   r2Parts: Array<{ partNumber: number; etag: string }>;
 }
@@ -451,15 +454,29 @@ export async function runFileUpload(opts: {
       if (serverStatus.mode === 'proxy-chunk') {
         uploadedChunkIndices = new Set(serverStatus.uploadedParts.map((p) => p.partNumber));
       }
+      session = {
+        ...session,
+        driver: serverStatus.driver,
+        mode: serverStatus.mode,
+        chunkSize: serverStatus.chunkSize,
+        chunkCount: serverStatus.chunkCount,
+        recommendedConcurrency: serverStatus.recommendedConcurrency,
+        expiresAt: serverStatus.expiresAt,
+      };
       onUpdate({
         sessionId: session.sessionId,
         driver: session.driver,
         status: 'uploading',
         message: '已恢复断点续传会话',
       });
-    } catch {
-      clearPersistedSession(rKey);
-      session = null;
+    } catch (err) {
+      const status = err instanceof ApiClientError ? err.status : 0;
+      if (status === 404 || status === 410) {
+        clearPersistedSession(rKey);
+        session = null;
+      } else {
+        throw err;
+      }
     }
   }
 
@@ -557,9 +574,27 @@ export async function runFileUpload(opts: {
       mode: init.mode,
       chunkSize: init.chunkSize,
       chunkCount: init.chunkCount,
+      recommendedConcurrency: init.recommendedConcurrency,
       expiresAt: init.expiresAt,
       r2Parts: [],
     };
+    if (init.mode === 'proxy-chunk') {
+      const resumedParts = init.uploadedParts;
+      if (resumedParts && resumedParts.length > 0) {
+        uploadedChunkIndices = new Set(resumedParts.map((p) => p.partNumber));
+      } else if (init.resumed) {
+        const serverStatus = await withRateLimitRetry(
+          () => api.uploads.status(init.sessionId),
+          signal,
+          onUpdate,
+          '恢复会话'
+        );
+        uploadedChunkIndices = new Set(serverStatus.uploadedParts.map((p) => p.partNumber));
+        session.chunkSize = serverStatus.chunkSize;
+        session.chunkCount = serverStatus.chunkCount;
+        session.recommendedConcurrency = serverStatus.recommendedConcurrency;
+      }
+    }
     if (init.mode !== 'direct-single') {
       savePersistedSession(rKey, session);
     }
@@ -567,7 +602,9 @@ export async function runFileUpload(opts: {
       sessionId: session.sessionId,
       driver: session.driver,
       status: 'uploading',
-      message: `已分配 ${session.driver.toUpperCase()} 驱动`,
+      message: init.resumed
+        ? `已恢复未完成上传，跳过 ${uploadedChunkIndices.size} 个已成功分片`
+        : `已分配 ${session.driver.toUpperCase()} 驱动`,
     });
   }
 
@@ -755,7 +792,11 @@ export async function runFileUpload(opts: {
   // Mode 3: Concurrent proxy-chunk upload (Telegram 19 MiB or Local-Storage)
   // with pipelined SHA-256, global 429 adaptive backoff, offline pause, and stall timeout
   const isTelegram = session.driver === 'telegram';
-  const maxConcurrency = isTelegram ? cfg.telegramConcurrency : cfg.proxyConcurrency;
+  const configuredConcurrency = isTelegram ? cfg.telegramConcurrency : cfg.proxyConcurrency;
+  const budgetConcurrency = recommendedProxyUploadConcurrency(session.chunkSize, configuredConcurrency);
+  const maxConcurrency = session.recommendedConcurrency
+    ? Math.max(1, Math.min(budgetConcurrency, session.recommendedConcurrency))
+    : budgetConcurrency;
 
   let doneBytes = 0;
   for (const idx of uploadedChunkIndices) {
@@ -875,11 +916,11 @@ export async function runFileUpload(opts: {
       inFlightBytes.delete(idx);
       emitProgress();
 
-      if (resp.status === 429) {
-        const ra = Number(resp.retryAfter || '5');
+      if (resp.status === 429 || resp.status === 503) {
+        const ra = Number(resp.retryAfter || (resp.status === 503 ? '1' : '5'));
         return {
           kind: 'rate_limit',
-          retryAfterSec: Number.isFinite(ra) && ra > 0 ? Math.ceil(ra) : 5,
+          retryAfterSec: Number.isFinite(ra) && ra > 0 ? Math.ceil(ra) : resp.status === 503 ? 1 : 5,
         };
       }
 
@@ -904,7 +945,9 @@ export async function runFileUpload(opts: {
     onRateLimitPause: (hit) => {
       const suffix = hit.downgraded ? `（并发降为 ${hit.newConcurrency}）` : '';
       onUpdate({
-        message: `触发 Telegram 频控，全部通道 ${hit.waitSec}s 后恢复${suffix}`,
+        message: isTelegram
+          ? `触发 Telegram 频控，全部通道 ${hit.waitSec}s 后恢复${suffix}`
+          : `上传节点繁忙，全部通道 ${hit.waitSec}s 后恢复${suffix}`,
       });
     },
     onOfflinePause: () => {

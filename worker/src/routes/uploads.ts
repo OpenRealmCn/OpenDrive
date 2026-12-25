@@ -1,9 +1,12 @@
 import { audit } from '../utils/audit';
 import { triggerAutoPreheat } from '../cdn/preheat';
 import {
+  PROXY_UPLOAD_CHUNK_HARD_CAP_BYTES,
   R2_DEFAULT_CHUNK_SIZE,
   R2_MAX_SIGN_PARTS,
   R2_SINGLE_UPLOAD_MAX,
+  automaticUploadChunkSize,
+  recommendedProxyUploadConcurrency,
   TG_CHUNK_SIZE,
   UPLOAD_PRESIGN_TTL_SEC,
   UPLOAD_SESSION_TTL_MS,
@@ -28,6 +31,7 @@ import { deleteTelegramMessage, parseTelegramBotPool, resolveBotForMeta, Telegra
 import { isTruthyEnv, type Env } from '../env';
 import { requireAdmin } from '../middleware/auth';
 import { tryInstantUpload } from '../utils/dedup';
+import { releaseChunkMemory, tryAcquireChunkMemory } from '../utils/chunkMemory';
 import { getUploadConfig, recordQuotaDelta } from '../utils/quota';
 import { jsonError, jsonOk, sanitizeFilename } from '../utils/range';
 
@@ -61,6 +65,87 @@ function parseUploadedParts(raw: string): UploadedPartRecord[] {
   }
 }
 
+async function loadProxyUploadedParts(db: D1Database, fileId: string): Promise<UploadedPartRecord[]> {
+  const chunks = await db
+    .prepare(
+      'SELECT chunk_index, size, remote_id FROM file_chunks WHERE file_id = ? ORDER BY chunk_index ASC'
+    )
+    .bind(fileId)
+    .all<{ chunk_index: number; size: number; remote_id: string }>();
+  return (chunks.results ?? []).map((ch) => ({
+    partNumber: ch.chunk_index,
+    remoteId: ch.remote_id,
+    size: ch.size,
+  }));
+}
+
+async function findResumableUploadSession(
+  db: D1Database,
+  input: {
+    folderId: string | null;
+    name: string;
+    size: number;
+    sha256: string | null;
+    driver: DriverId;
+    storageId: string;
+  }
+): Promise<(UploadSessionRow & { file_name: string }) | null> {
+  const now = Date.now();
+  if (input.sha256) {
+    // A request that carries a content hash may only resume a session with the same hash.
+    // Falling back to name+size would splice a different file into the unfinished session.
+    const byHash = input.folderId
+      ? await db
+          .prepare(
+            `SELECT s.id, s.file_id, s.driver, s.storage_id, s.remote_upload_id, s.total_size, s.chunk_size, s.chunk_count, s.uploaded_parts, s.expires_at, s.created_at, f.name AS file_name
+             FROM upload_sessions s
+             JOIN files f ON f.id = s.file_id
+             WHERE f.folder_id = ? AND f.size = ? AND f.sha256 = ? AND f.status = 'uploading'
+               AND f.deleted_at IS NULL AND s.expires_at > ? AND s.driver = ? AND s.storage_id = ?
+             ORDER BY s.created_at DESC LIMIT 1`
+          )
+          .bind(input.folderId, input.size, input.sha256, now, input.driver, input.storageId)
+          .first<UploadSessionRow & { file_name: string }>()
+      : await db
+          .prepare(
+            `SELECT s.id, s.file_id, s.driver, s.storage_id, s.remote_upload_id, s.total_size, s.chunk_size, s.chunk_count, s.uploaded_parts, s.expires_at, s.created_at, f.name AS file_name
+             FROM upload_sessions s
+             JOIN files f ON f.id = s.file_id
+             WHERE f.folder_id IS NULL AND f.size = ? AND f.sha256 = ? AND f.status = 'uploading'
+               AND f.deleted_at IS NULL AND s.expires_at > ? AND s.driver = ? AND s.storage_id = ?
+             ORDER BY s.created_at DESC LIMIT 1`
+          )
+          .bind(input.size, input.sha256, now, input.driver, input.storageId)
+          .first<UploadSessionRow & { file_name: string }>();
+    return byHash ?? null;
+  }
+
+  const byName = input.folderId
+    ? await db
+        .prepare(
+          `SELECT s.id, s.file_id, s.driver, s.storage_id, s.remote_upload_id, s.total_size, s.chunk_size, s.chunk_count, s.uploaded_parts, s.expires_at, s.created_at, f.name AS file_name
+           FROM upload_sessions s
+           JOIN files f ON f.id = s.file_id
+           WHERE f.folder_id = ? AND f.name = ? AND f.size = ? AND f.status = 'uploading'
+             AND f.deleted_at IS NULL AND s.expires_at > ? AND s.driver = ? AND s.storage_id = ?
+           ORDER BY s.created_at DESC LIMIT 1`
+        )
+        .bind(input.folderId, input.name, input.size, now, input.driver, input.storageId)
+        .first<UploadSessionRow & { file_name: string }>()
+    : await db
+        .prepare(
+          `SELECT s.id, s.file_id, s.driver, s.storage_id, s.remote_upload_id, s.total_size, s.chunk_size, s.chunk_count, s.uploaded_parts, s.expires_at, s.created_at, f.name AS file_name
+           FROM upload_sessions s
+           JOIN files f ON f.id = s.file_id
+           WHERE f.folder_id IS NULL AND f.name = ? AND f.size = ? AND f.status = 'uploading'
+             AND f.deleted_at IS NULL AND s.expires_at > ? AND s.driver = ? AND s.storage_id = ?
+           ORDER BY s.created_at DESC LIMIT 1`
+        )
+        .bind(input.name, input.size, now, input.driver, input.storageId)
+        .first<UploadSessionRow & { file_name: string }>();
+  return byName ?? null;
+}
+
 class ChunkTooLargeError extends Error {
   constructor() {
     super(`CHUNK_TOO_LARGE`);
@@ -69,10 +154,46 @@ class ChunkTooLargeError extends Error {
 
 export async function readBoundedArrayBuffer(
   stream: ReadableStream<Uint8Array> | null,
-  maxBytes: number
+  maxBytes: number,
+  expectedLength?: number
 ): Promise<ArrayBuffer> {
   if (!stream) return new ArrayBuffer(0);
   const reader = stream.getReader();
+  const knownLength =
+    typeof expectedLength === 'number' &&
+    Number.isFinite(expectedLength) &&
+    expectedLength > 0 &&
+    expectedLength <= maxBytes
+      ? Math.floor(expectedLength)
+      : 0;
+
+  if (knownLength > 0) {
+    const out = new Uint8Array(knownLength);
+    let offset = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        if (offset + value.byteLength > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new ChunkTooLargeError();
+        }
+        if (offset + value.byteLength > knownLength) {
+          // Content-Length underestimated the body; reject rather than grow without bound.
+          await reader.cancel().catch(() => {});
+          throw new ChunkTooLargeError();
+        }
+        out.set(value, offset);
+        offset += value.byteLength;
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    if (offset === knownLength) return out.buffer;
+    return out.buffer.slice(0, offset);
+  }
+
   const chunks: Uint8Array[] = [];
   let total = 0;
   try {
@@ -317,6 +438,48 @@ uploadRoutes.post('/init', async (c) => {
     throw err;
   }
 
+  const resumed = await findResumableUploadSession(c.env.DB, {
+    folderId,
+    name,
+    size,
+    sha256,
+    driver: driver.type,
+    storageId: driver.instanceId,
+  });
+  if (resumed) {
+    const uploadChunkConfig = await getUploadConfig(c.env.DB);
+    const proxyMode = isProxyChunkUpload(c.env, resumed.driver);
+    const uploadedParts = proxyMode
+      ? await loadProxyUploadedParts(c.env.DB, resumed.file_id)
+      : parseUploadedParts(resumed.uploaded_parts);
+    const mode: UploadMode = proxyMode
+      ? 'proxy-chunk'
+      : resumed.remote_upload_id
+        ? 'direct-multipart'
+        : 'direct-single';
+    const resp: UploadInitResponse = {
+      sessionId: resumed.id,
+      fileId: resumed.file_id,
+      driver: resumed.driver,
+      storageId: resumed.storage_id ?? undefined,
+      mode,
+      chunkSize: resumed.chunk_size,
+      chunkCount: resumed.chunk_count,
+      recommendedConcurrency: proxyMode
+        ? recommendedProxyUploadConcurrency(
+            resumed.chunk_size,
+            resumed.driver === 'telegram'
+              ? uploadChunkConfig.telegramConcurrency
+              : uploadChunkConfig.proxyConcurrency
+          )
+        : undefined,
+      resumed: true,
+      uploadedParts,
+      expiresAt: resumed.expires_at,
+    };
+    return jsonOk(c, resp, 200);
+  }
+
   const fileId = crypto.randomUUID();
   const sessionId = crypto.randomUUID();
   const now = Date.now();
@@ -325,6 +488,8 @@ uploadRoutes.post('/init', async (c) => {
   let mode: UploadMode;
   let chunkSize: number;
   let chunkCount: number;
+
+  const uploadChunkConfig = await getUploadConfig(c.env.DB);
 
   if (driver.type === 'r2' && !isTruthyEnv(c.env.LOCAL_STORAGE)) {
     if (size <= R2_SINGLE_UPLOAD_MAX) {
@@ -338,7 +503,11 @@ uploadRoutes.post('/init', async (c) => {
     }
   } else {
     mode = 'proxy-chunk';
-    chunkSize = driver.capabilities.defaultChunkSize || TG_CHUNK_SIZE;
+    const concurrency =
+      driver.type === 'telegram'
+        ? uploadChunkConfig.telegramConcurrency
+        : uploadChunkConfig.proxyConcurrency;
+    chunkSize = automaticUploadChunkSize(driver.type, driver.capabilities, concurrency);
     chunkCount = size === 0 ? 0 : Math.ceil(size / chunkSize);
   }
 
@@ -401,6 +570,15 @@ uploadRoutes.post('/init', async (c) => {
     chunkSize,
     chunkCount,
     requiresChunkSha256: driver.capabilities.requiresClientSha256,
+    recommendedConcurrency:
+      mode === 'proxy-chunk'
+        ? recommendedProxyUploadConcurrency(
+            chunkSize,
+            driver.type === 'telegram'
+              ? uploadChunkConfig.telegramConcurrency
+              : uploadChunkConfig.proxyConcurrency
+          )
+        : undefined,
     directUploadUrl: initRes.directUploadUrl,
     expiresAt,
   };
@@ -444,6 +622,7 @@ uploadRoutes.get('/:sessionId', async (c) => {
       ? 'direct-multipart'
       : 'direct-single';
 
+  const uploadChunkConfig = proxyMode ? await getUploadConfig(c.env.DB) : null;
   const status: UploadSessionStatus = {
     sessionId: session.id,
     fileId: session.file_id,
@@ -453,6 +632,15 @@ uploadRoutes.get('/:sessionId', async (c) => {
     totalSize: session.total_size,
     chunkSize: session.chunk_size,
     chunkCount: session.chunk_count,
+    recommendedConcurrency:
+      proxyMode && uploadChunkConfig
+        ? recommendedProxyUploadConcurrency(
+            session.chunk_size,
+            session.driver === 'telegram'
+              ? uploadChunkConfig.telegramConcurrency
+              : uploadChunkConfig.proxyConcurrency
+          )
+        : undefined,
     uploadedParts,
     expiresAt: session.expires_at,
   };
@@ -542,9 +730,13 @@ uploadRoutes.put('/:sessionId/chunks/:idx', async (c) => {
   }
 
   const driver = await getDriverForFile(c.env, { driver: session.driver, storage_id: session.storage_id });
-  const maxAllowedChunk = Math.min(driver.capabilities.maxChunkSize || TG_CHUNK_SIZE, 90 * 1024 * 1024);
+  const maxAllowedChunk = Math.min(
+    driver.capabilities.maxChunkSize || TG_CHUNK_SIZE,
+    PROXY_UPLOAD_CHUNK_HARD_CAP_BYTES
+  );
 
   const contentLengthHeader = c.req.header('Content-Length');
+  let contentLength: number | undefined;
   if (contentLengthHeader) {
     const cl = Number(contentLengthHeader);
     if (!Number.isFinite(cl) || cl <= 0 || cl > maxAllowedChunk) {
@@ -555,126 +747,159 @@ uploadRoutes.put('/:sessionId/chunks/:idx', async (c) => {
         413
       );
     }
+    contentLength = cl;
   }
 
-  let bodyBuf: ArrayBuffer;
-  try {
-    bodyBuf = await readBoundedArrayBuffer(c.req.raw.body, maxAllowedChunk);
-  } catch (err) {
-    if (err instanceof ChunkTooLargeError) {
-      return jsonError(
-        c,
-        'CHUNK_TOO_LARGE',
-        `单片大小不得超过 ${Math.round(maxAllowedChunk / (1024 * 1024))} MiB (${maxAllowedChunk} 字节)`,
-        413
-      );
-    }
-    throw err;
-  }
-  if (bodyBuf.byteLength <= 0 || bodyBuf.byteLength > maxAllowedChunk) {
+  const remainingBytes = Math.max(0, session.total_size - idx * Math.max(session.chunk_size, 0));
+  const expectedChunkBytes =
+    session.chunk_size > 0
+      ? Math.min(session.chunk_size, remainingBytes || session.chunk_size)
+      : remainingBytes;
+  const maxChunkBytes = Math.min(maxAllowedChunk, expectedChunkBytes > 0 ? expectedChunkBytes : maxAllowedChunk);
+  if (contentLength !== undefined && contentLength > maxChunkBytes) {
+    await c.req.raw.body?.cancel().catch(() => {});
     return jsonError(
       c,
       'CHUNK_TOO_LARGE',
-      `单片大小无效或超过 ${Math.round(maxAllowedChunk / (1024 * 1024))} MiB (${maxAllowedChunk} 字节)`,
+      `该分片大小必须为 ${maxChunkBytes} 字节，实际为 ${contentLength} 字节`,
       413
     );
   }
-
-  // Optional SHA-256 integrity check
-  const expectedSha = c.req.header('X-Chunk-Sha256')?.trim().toLowerCase() || null;
-  let actualSha: string | null = null;
-  if (expectedSha) {
-    actualSha = await sha256HexBuffer(bodyBuf);
-    if (actualSha !== expectedSha) {
-      return jsonError(c, 'CHECKSUM_MISMATCH', '分片 SHA-256 校验失败，请重传该分片', 400);
-    }
+  // Without Content-Length the body may be as large as this session chunk; reserve that full size.
+  const reserveBytes = contentLength ?? maxChunkBytes;
+  if (!tryAcquireChunkMemory(reserveBytes)) {
+    await c.req.raw.body?.cancel().catch(() => {});
+    c.header('Retry-After', '1');
+    return jsonError(
+      c,
+      'WORKER_MEMORY_PRESSURE',
+      '当前节点正在处理其他分片，内存紧张，请稍后重试该分片',
+      503
+    );
   }
 
-  const file = await c.env.DB.prepare('SELECT storage_key FROM files WHERE id = ?')
-    .bind(session.file_id)
-    .first<{ storage_key: string | null }>();
-
-  // Check if an older chunk exists for idempotent replacement
-  const prevChunk = await c.env.DB.prepare(
-    'SELECT remote_meta FROM file_chunks WHERE file_id = ? AND chunk_index = ?'
-  )
-    .bind(session.file_id, idx)
-    .first<{ remote_meta: string | null }>();
-
-  let uploaded: { remoteId: string; remoteMeta?: Record<string, unknown> };
   try {
-    uploaded = await driver.uploadChunk!({
-      fileId: session.file_id,
-      storageKey:
-        file?.storage_key ||
-        (session.driver === 'telegram' ? c.env.TG_CHANNEL_ID : `files/${session.file_id}`),
-      remoteUploadId: session.remote_upload_id ?? undefined,
-      chunkIndex: idx,
-      body: bodyBuf,
-      size: bodyBuf.byteLength,
-      sha256: actualSha ?? expectedSha ?? undefined,
-    });
-  } catch (err) {
-    if (err instanceof TelegramRateLimitError || err instanceof RateLimitedError) {
-      const waitSec = err.retryAfterSec ?? 5;
-      c.header('Retry-After', String(waitSec));
+    let bodyBuf: ArrayBuffer;
+    try {
+      bodyBuf = await readBoundedArrayBuffer(c.req.raw.body, maxChunkBytes, contentLength);
+    } catch (err) {
+      if (err instanceof ChunkTooLargeError) {
+        return jsonError(
+          c,
+          'CHUNK_TOO_LARGE',
+          `该分片大小不得超过 ${maxChunkBytes} 字节`,
+          413
+        );
+      }
+      throw err;
+    }
+    if (bodyBuf.byteLength <= 0 || bodyBuf.byteLength !== maxChunkBytes) {
       return jsonError(
         c,
-        err instanceof TelegramRateLimitError ? 'TELEGRAM_RATE_LIMITED' : 'STORAGE_RATE_LIMITED',
-        `上游存储触发频控，请在 ${waitSec} 秒后重试该分片`,
-        429
+        'CHUNK_TOO_LARGE',
+        `该分片大小必须为 ${maxChunkBytes} 字节，实际为 ${bodyBuf.byteLength} 字节`,
+        413
       );
     }
-    throw err;
-  }
 
-  const now = Date.now();
-  await c.env.DB.prepare(
-    `INSERT OR REPLACE INTO file_chunks (file_id, chunk_index, size, sha256, remote_id, remote_meta, storage_id, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-  )
-    .bind(
-      session.file_id,
-      idx,
-      bodyBuf.byteLength,
-      actualSha ?? expectedSha,
-      uploaded.remoteId,
-      uploaded.remoteMeta ? JSON.stringify(uploaded.remoteMeta) : null,
-      session.storage_id ?? driver.instanceId,
-      now
-    )
-    .run();
-
-  // Best-effort async delete old Telegram message on idempotent retry
-  if (session.driver === 'telegram' && prevChunk?.remote_meta) {
-    const pool = parseTelegramBotPool(c.env);
-    if (pool.length > 0) {
-      try {
-        const prevMeta = JSON.parse(prevChunk.remote_meta) as {
-          message_id?: number;
-          chat_id?: string;
-          bot_id?: string;
-          bot_index?: number;
-        };
-        if (prevMeta.chat_id && typeof prevMeta.message_id === 'number') {
-          const prevBot = resolveBotForMeta(pool, prevMeta);
-          c.executionCtx.waitUntil(
-            deleteTelegramMessage(prevBot.token, prevMeta.chat_id, prevMeta.message_id)
-          );
-        }
-      } catch {
-        // Ignore malformed previous metadata
+    // Optional SHA-256 integrity check
+    const expectedSha = c.req.header('X-Chunk-Sha256')?.trim().toLowerCase() || null;
+    let actualSha: string | null = null;
+    if (expectedSha) {
+      actualSha = await sha256HexBuffer(bodyBuf);
+      if (actualSha !== expectedSha) {
+        return jsonError(c, 'CHECKSUM_MISMATCH', '分片 SHA-256 校验失败，请重传该分片', 400);
       }
     }
+
+    const file = await c.env.DB.prepare('SELECT storage_key FROM files WHERE id = ?')
+      .bind(session.file_id)
+      .first<{ storage_key: string | null }>();
+
+    // Check if an older chunk exists for idempotent replacement
+    const prevChunk = await c.env.DB.prepare(
+      'SELECT remote_meta FROM file_chunks WHERE file_id = ? AND chunk_index = ?'
+    )
+      .bind(session.file_id, idx)
+      .first<{ remote_meta: string | null }>();
+
+    let uploaded: { remoteId: string; remoteMeta?: Record<string, unknown> };
+    try {
+      uploaded = await driver.uploadChunk!({
+        fileId: session.file_id,
+        storageKey:
+          file?.storage_key ||
+          (session.driver === 'telegram' ? c.env.TG_CHANNEL_ID : `files/${session.file_id}`),
+        remoteUploadId: session.remote_upload_id ?? undefined,
+        chunkIndex: idx,
+        body: bodyBuf,
+        size: bodyBuf.byteLength,
+        sha256: actualSha ?? expectedSha ?? undefined,
+      });
+    } catch (err) {
+      if (err instanceof TelegramRateLimitError || err instanceof RateLimitedError) {
+        const waitSec = err.retryAfterSec ?? 5;
+        c.header('Retry-After', String(waitSec));
+        return jsonError(
+          c,
+          err instanceof TelegramRateLimitError ? 'TELEGRAM_RATE_LIMITED' : 'STORAGE_RATE_LIMITED',
+          `上游存储触发频控，请在 ${waitSec} 秒后重试该分片`,
+          429
+        );
+      }
+      throw err;
+    }
+
+    const now = Date.now();
+    await c.env.DB.prepare(
+      `INSERT OR REPLACE INTO file_chunks (file_id, chunk_index, size, sha256, remote_id, remote_meta, storage_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+      .bind(
+        session.file_id,
+        idx,
+        bodyBuf.byteLength,
+        actualSha ?? expectedSha,
+        uploaded.remoteId,
+        uploaded.remoteMeta ? JSON.stringify(uploaded.remoteMeta) : null,
+        session.storage_id ?? driver.instanceId,
+        now
+      )
+      .run();
+
+    // Best-effort async delete old Telegram message on idempotent retry
+    if (session.driver === 'telegram' && prevChunk?.remote_meta) {
+      const pool = parseTelegramBotPool(c.env);
+      if (pool.length > 0) {
+        try {
+          const prevMeta = JSON.parse(prevChunk.remote_meta) as {
+            message_id?: number;
+            chat_id?: string;
+            bot_id?: string;
+            bot_index?: number;
+          };
+          if (prevMeta.chat_id && typeof prevMeta.message_id === 'number') {
+            const prevBot = resolveBotForMeta(pool, prevMeta);
+            c.executionCtx.waitUntil(
+              deleteTelegramMessage(prevBot.token, prevMeta.chat_id, prevMeta.message_id)
+            );
+          }
+        } catch {
+          // Ignore malformed previous metadata
+        }
+      }
+    }
+
+    await recordQuotaDelta(c.env.DB, {
+      workerRequests: 1,
+      tgUploads: session.driver === 'telegram' ? 1 : 0,
+      r2ClassA: session.driver === 'r2' ? 1 : 0,
+    }).catch(() => {});
+
+    return jsonOk(c, { chunkIndex: idx, remoteId: uploaded.remoteId, size: bodyBuf.byteLength });
+  } finally {
+    releaseChunkMemory(reserveBytes);
   }
-
-  await recordQuotaDelta(c.env.DB, {
-    workerRequests: 1,
-    tgUploads: session.driver === 'telegram' ? 1 : 0,
-    r2ClassA: session.driver === 'r2' ? 1 : 0,
-  }).catch(() => {});
-
-  return jsonOk(c, { chunkIndex: idx, remoteId: uploaded.remoteId, size: bodyBuf.byteLength });
 });
 
 uploadRoutes.post('/:sessionId/complete', async (c) => {

@@ -94,6 +94,120 @@ export const TG_CHUNK_SIZE = 19 * 1024 * 1024; // 19,922,944 bytes (under Bot AP
 export const TG_MAX_CHUNKS_PER_REQ = 20; // Worst-case 40 subrequests < 50 Workers limit
 export const TG_SINGLE_REQ_MAX_BYTES = TG_CHUNK_SIZE * TG_MAX_CHUNKS_PER_REQ; // ~380 MiB
 
+/** Smallest configurable proxy-chunk size. */
+export const UPLOAD_CHUNK_SIZE_MIN_BYTES = 1 * 1024 * 1024; // 1 MiB
+/** Cloudflare Workers request body is 100 MB; keep a 90 MiB safety cap. */
+export const PROXY_UPLOAD_CHUNK_HARD_CAP_BYTES = 90 * 1024 * 1024;
+/**
+ * Soft budget for chunk bodies held in one Worker isolate.
+ * Workers memory limit is 128 MB; leave headroom for the runtime and copies.
+ */
+export const WORKER_CHUNK_INFLIGHT_BUDGET_BYTES = 64 * 1024 * 1024;
+
+/** Cap concurrent proxy chunks so in-flight bodies stay near the isolate budget. */
+export function recommendedProxyUploadConcurrency(chunkSize: number, configuredMax: number): number {
+  const cap = Math.max(1, Math.floor(configuredMax) || 1);
+  if (!Number.isFinite(chunkSize) || chunkSize <= 0) return cap;
+  const byBudget = Math.max(1, Math.floor(WORKER_CHUNK_INFLIGHT_BUDGET_BYTES / chunkSize));
+  return Math.max(1, Math.min(cap, byBudget));
+}
+
+/**
+ * Choose a proxy-chunk size automatically.
+ * Stays within the driver hard maximum and keeps concurrency * chunk size
+ * inside the isolate memory budget.
+ */
+export function automaticUploadChunkSize(
+  driver: DriverId,
+  capabilities: { defaultChunkSize?: number; maxChunkSize?: number } | undefined,
+  concurrency: number
+): number {
+  const limit = getDriverUploadChunkLimit(driver);
+  const preferred =
+    (capabilities?.defaultChunkSize && capabilities.defaultChunkSize > 0
+      ? capabilities.defaultChunkSize
+      : limit?.defaultChunkSize) || TG_CHUNK_SIZE;
+  const capabilityMax =
+    (capabilities?.maxChunkSize && capabilities.maxChunkSize > 0
+      ? capabilities.maxChunkSize
+      : limit?.maxChunkSize) || preferred;
+  const tableMax = limit?.maxChunkSize ?? capabilityMax;
+  const hardMax = Math.max(1, Math.min(capabilityMax, tableMax, PROXY_UPLOAD_CHUNK_HARD_CAP_BYTES));
+  const minSize = Math.min(limit?.minChunkSize ?? UPLOAD_CHUNK_SIZE_MIN_BYTES, hardMax);
+  const safeConcurrency = Math.max(1, Math.floor(concurrency) || 1);
+  const byBudget = Math.max(minSize, Math.floor(WORKER_CHUNK_INFLIGHT_BUDGET_BYTES / safeConcurrency));
+  return Math.max(minSize, Math.min(hardMax, preferred, byBudget));
+}
+
+export interface DriverUploadChunkLimit {
+  driver: DriverId;
+  label: string;
+  defaultChunkSize: number;
+  maxChunkSize: number;
+  minChunkSize: number;
+}
+
+/**
+ * Canonical per-driver upload chunk defaults and hard maxima.
+ * Driver capability objects must stay in sync with these values.
+ */
+export const DRIVER_UPLOAD_CHUNK_LIMITS: readonly DriverUploadChunkLimit[] = [
+  {
+    driver: 'telegram',
+    label: 'Telegram',
+    defaultChunkSize: TG_CHUNK_SIZE,
+    maxChunkSize: TG_CHUNK_SIZE,
+    minChunkSize: UPLOAD_CHUNK_SIZE_MIN_BYTES,
+  },
+  {
+    driver: 'github',
+    label: 'GitHub',
+    defaultChunkSize: 32 * 1024 * 1024,
+    maxChunkSize: 90 * 1024 * 1024,
+    minChunkSize: UPLOAD_CHUNK_SIZE_MIN_BYTES,
+  },
+  {
+    driver: 'huggingface',
+    label: 'Hugging Face',
+    defaultChunkSize: 32 * 1024 * 1024,
+    maxChunkSize: 90 * 1024 * 1024,
+    minChunkSize: UPLOAD_CHUNK_SIZE_MIN_BYTES,
+  },
+  {
+    driver: 'modelscope',
+    label: 'ModelScope',
+    defaultChunkSize: 16 * 1024 * 1024,
+    maxChunkSize: 90 * 1024 * 1024,
+    minChunkSize: UPLOAD_CHUNK_SIZE_MIN_BYTES,
+  },
+  {
+    driver: 'feishu_drive',
+    label: '飞书云空间',
+    defaultChunkSize: 16 * 1024 * 1024,
+    maxChunkSize: 40 * 1024 * 1024,
+    minChunkSize: UPLOAD_CHUNK_SIZE_MIN_BYTES,
+  },
+  {
+    driver: 'local',
+    label: '本地磁盘',
+    defaultChunkSize: R2_DEFAULT_CHUNK_SIZE,
+    maxChunkSize: PROXY_UPLOAD_CHUNK_HARD_CAP_BYTES,
+    minChunkSize: UPLOAD_CHUNK_SIZE_MIN_BYTES,
+  },
+  {
+    driver: 'r2',
+    label: 'Cloudflare R2',
+    defaultChunkSize: R2_DEFAULT_CHUNK_SIZE,
+    maxChunkSize: PROXY_UPLOAD_CHUNK_HARD_CAP_BYTES,
+    minChunkSize: R2_MIN_PART_SIZE,
+  },
+];
+
+export function getDriverUploadChunkLimit(driver: DriverId): DriverUploadChunkLimit | undefined {
+  return DRIVER_UPLOAD_CHUNK_LIMITS.find((item) => item.driver === driver);
+}
+
+
 export const DOWNLOAD_SIGN_TTL_SEC = 600;
 export const UPLOAD_PRESIGN_TTL_SEC = 900;
 export const UPLOAD_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
@@ -184,6 +298,10 @@ export interface UploadInitResponse {
   chunkSize: number;
   chunkCount: number;
   requiresChunkSha256?: boolean;
+  /** Memory-safe concurrency for this session's chunk size. */
+  recommendedConcurrency?: number;
+  resumed?: boolean;
+  uploadedParts?: UploadedPartRecord[];
   directUploadUrl?: string;
   expiresAt: number;
   instant?: boolean;
@@ -206,6 +324,7 @@ export interface UploadSessionStatus {
   totalSize: number;
   chunkSize: number;
   chunkCount: number;
+  recommendedConcurrency?: number;
   uploadedParts: UploadedPartRecord[];
   expiresAt: number;
 }

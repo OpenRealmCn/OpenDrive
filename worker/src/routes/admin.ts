@@ -214,6 +214,35 @@ adminRoutes.put('/settings', async (c) => {
     return jsonError(c, 'INVALID_INPUT', '无效的配置请求体', 400);
   }
 
+  let pendingR2Soft: number | undefined;
+  let pendingR2Hard: number | undefined;
+  if (body.r2SoftLimitBytes !== undefined || body.r2HardLimitBytes !== undefined) {
+    const currentLimits = await getEffectiveR2Limits(c.env);
+    const nextHard =
+      body.r2HardLimitBytes !== undefined ? Math.floor(body.r2HardLimitBytes) : currentLimits.hardLimitBytes;
+    const nextSoft =
+      body.r2SoftLimitBytes !== undefined ? Math.floor(body.r2SoftLimitBytes) : currentLimits.softLimitBytes;
+
+    if (
+      !Number.isFinite(nextSoft) ||
+      !Number.isFinite(nextHard) ||
+      nextSoft < R2_SAFE_MIN_BYTES ||
+      nextHard < R2_SAFE_MIN_BYTES ||
+      nextSoft > currentLimits.maxSoftLimitBytes ||
+      nextHard > currentLimits.maxHardLimitBytes ||
+      nextSoft > nextHard
+    ) {
+      return jsonError(
+        c,
+        'INVALID_INPUT',
+        'R2 软/硬上限超出免费额度安全范围（需满足 1 GiB ≤ 软上限 ≤ 硬上限 ≤ 9.5 GiB）',
+        400
+      );
+    }
+    pendingR2Soft = body.r2SoftLimitBytes !== undefined ? nextSoft : undefined;
+    pendingR2Hard = body.r2HardLimitBytes !== undefined ? nextHard : undefined;
+  }
+
   if (body.downloadEndpoints !== undefined) {
     const validated = validateEndpoints(body.downloadEndpoints);
     if (!validated) {
@@ -261,35 +290,11 @@ adminRoutes.put('/settings', async (c) => {
     await setSetting(c.env.DB, 'upload_config', merged);
   }
 
-  if (body.r2SoftLimitBytes !== undefined || body.r2HardLimitBytes !== undefined) {
-    const currentLimits = await getEffectiveR2Limits(c.env);
-    const nextHard =
-      body.r2HardLimitBytes !== undefined ? Math.floor(body.r2HardLimitBytes) : currentLimits.hardLimitBytes;
-    const nextSoft =
-      body.r2SoftLimitBytes !== undefined ? Math.floor(body.r2SoftLimitBytes) : currentLimits.softLimitBytes;
-
-    if (
-      !Number.isFinite(nextSoft) ||
-      !Number.isFinite(nextHard) ||
-      nextSoft < R2_SAFE_MIN_BYTES ||
-      nextHard < R2_SAFE_MIN_BYTES ||
-      nextSoft > currentLimits.maxSoftLimitBytes ||
-      nextHard > currentLimits.maxHardLimitBytes ||
-      nextSoft > nextHard
-    ) {
-      return jsonError(
-        c,
-        'INVALID_INPUT',
-        'R2 软/硬上限超出免费额度安全范围（需满足 1 GiB ≤ 软上限 ≤ 硬上限 ≤ 9.5 GiB）',
-        400
-      );
-    }
-    if (body.r2SoftLimitBytes !== undefined) {
-      await setSetting(c.env.DB, 'r2_soft_limit_bytes', nextSoft);
-    }
-    if (body.r2HardLimitBytes !== undefined) {
-      await setSetting(c.env.DB, 'r2_hard_limit_bytes', nextHard);
-    }
+  if (pendingR2Soft !== undefined) {
+    await setSetting(c.env.DB, 'r2_soft_limit_bytes', pendingR2Soft);
+  }
+  if (pendingR2Hard !== undefined) {
+    await setSetting(c.env.DB, 'r2_hard_limit_bytes', pendingR2Hard);
   }
 
   await Promise.all([
