@@ -1,4 +1,3 @@
-import { isSwDownloadSupported, startSwAcceleratedDownload } from '../download/swDownloader';
 import type {
   FileItem,
   FileViewMode,
@@ -52,7 +51,9 @@ import { FilePreviewModal } from '../components/FilePreviewModal';
 import { OfflineDownloadDialog } from '../components/OfflineDownloadDialog';
 import { ShareModal, type ShareModalTarget } from '../components/ShareModal';
 import { UploadQueue } from '../components/UploadQueue';
-import { downloadSegmentedWithFailover } from '../download/downloader';
+import { downloadViaBrowser, getSwAccelUserPref, setSwAccelUserPref, shouldUseSwAcceleration } from '../download/nativeDownload';
+import FormControlLabel from '@mui/material/FormControlLabel';
+import Switch from '@mui/material/Switch';
 import { useAppTheme } from '../theme/ThemeContext';
 import { clearUploadResumeKey, getPersistedSessionId, runFileUpload, type UploadTaskState } from '../upload/uploader';
 
@@ -109,6 +110,7 @@ export function Drive({ onNavigate, onLoggedOut }: Props) {
   const [previewFile, setPreviewFile] = useState<FileItem | null>(null);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [downloadNote, setDownloadNote] = useState('');
+  const [swPref, setSwPref] = useState<'on' | 'off' | null>(() => getSwAccelUserPref());
   const [bannerDismissed, setBannerDismissed] = useState(false);
   const [snack, setSnack] = useState<string>('');
 
@@ -540,41 +542,14 @@ export function Drive({ onNavigate, onLoggedOut }: Props) {
     setDownloadingId(file.id);
     setDownloadNote(`正在获取 ${file.name} 下载链接...`);
     try {
-      const runStandardDownload = () =>
-        downloadSegmentedWithFailover({
-          getDownloadUrl: (epId) => api.files.downloadUrl(file.id, { endpointId: epId }),
-          endpoints,
-          preferredEndpointId: selectedEndpointId || undefined,
-          onProgress: (_l, _t, txt) => setDownloadNote(`${file.name}: ${txt}`),
-        });
-
-      if (isSwDownloadSupported() && file.size >= 8 * 1024 * 1024) {
-        try {
-          const plan = await api.files.downloadPlan(file.id);
-          const started = await startSwAcceleratedDownload(
-            plan,
-            (p) => {
-              if (p.done) {
-                setDownloadNote('');
-              } else {
-                const pct = p.totalBytes > 0 ? Math.round((p.bytesSent / p.totalBytes) * 100) : 0;
-                setDownloadNote(`${file.name}: 并发下载中 ${pct}%`);
-              }
-            },
-            () => {
-              setDownloadNote(`${file.name}: 并发下载中断，已自动切换为普通下载...`);
-              void runStandardDownload()
-                .catch((e) => setError(e instanceof Error ? e.message : '下载失败'))
-                .finally(() => setDownloadNote(''));
-            }
-          );
-          if (started) return;
-          setDownloadNote(`${file.name}: 加速通道不可用，已自动切换为普通下载...`);
-        } catch {
-          setDownloadNote(`${file.name}: 加速通道初始化失败，已自动切换为普通下载...`);
-        }
-      }
-      await runStandardDownload();
+      // Default: browser-native download via signed direct / dl-node URL (Content-Disposition: attachment).
+      // Optional SW concurrent acceleration (admin opt-in, desktop only) falls back to the native URL.
+      await downloadViaBrowser({
+        getDownloadUrl: () => api.files.downloadUrl(file.id, { endpointId: selectedEndpointId || undefined }),
+        getPlan: () => api.files.downloadPlan(file.id),
+        allowSwAcceleration: shouldUseSwAcceleration(Boolean(siteConfig.concurrentDownloadAcceleration)),
+        onNote: (n) => setDownloadNote(`${file.name}: ${n}`),
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : '下载失败');
     } finally {
@@ -729,6 +704,24 @@ export function Drive({ onNavigate, onLoggedOut }: Props) {
                 <MenuItem value="r2">Cloudflare R2</MenuItem>
                 <MenuItem value="telegram">Telegram</MenuItem>
               </Select>
+
+              {siteConfig.concurrentDownloadAcceleration && (
+                <FormControlLabel
+                  sx={{ m: 0 }}
+                  control={
+                    <Switch
+                      size="small"
+                      checked={swPref !== 'off'}
+                      onChange={(e) => {
+                        const v = e.target.checked ? 'on' : 'off';
+                        setSwAccelUserPref(v);
+                        setSwPref(v);
+                      }}
+                    />
+                  }
+                  label="并发分片下载加速（仅桌面端）"
+                />
+              )}
 
               <Button
                 variant="contained"

@@ -32,6 +32,8 @@ export interface SiteConfig {
   defaultViewMode: FileViewMode;
   defaultUploadDriver: UploadDriverChoice;
   defaultShareExpiryDays: number | null;
+  /** 并发分片下载加速（Service Worker），默认关闭；关闭时一律使用浏览器原生下载 */
+  concurrentDownloadAcceleration: boolean;
 }
 
 export interface UploadConfig {

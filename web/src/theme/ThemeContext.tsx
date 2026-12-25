@@ -25,6 +25,7 @@ export const DEFAULT_SITE_CONFIG: SiteConfig = {
   defaultViewMode: 'list',
   defaultUploadDriver: 'auto',
   defaultShareExpiryDays: 7,
+  concurrentDownloadAcceleration: false,
 };
 
 interface ThemeContextValue {

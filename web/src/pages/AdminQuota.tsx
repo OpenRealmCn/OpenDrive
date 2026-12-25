@@ -260,6 +260,7 @@ export function AdminQuota({ initialTab = 'overview', onNavigate, onLoggedOut }:
         r2HardLimitBytes: hardBytes,
         siteConfig: {
           defaultUploadDriver: siteForm.defaultUploadDriver,
+          concurrentDownloadAcceleration: siteForm.concurrentDownloadAcceleration === true,
         },
         uploadConfig: uploadForm,
       });
@@ -918,6 +919,17 @@ export function AdminQuota({ initialTab = 'overview', onNavigate, onLoggedOut }:
                             />
                           }
                           label="开启只读保护熔断器（紧急拦截一切上传、新建与删除操作）"
+                        />
+                        <FormControlLabel
+                          control={
+                            <Switch
+                              checked={siteForm.concurrentDownloadAcceleration === true}
+                              onChange={(e) =>
+                                setSiteForm((s) => ({ ...s, concurrentDownloadAcceleration: e.target.checked }))
+                              }
+                            />
+                          }
+                          label="并发分片下载加速（默认关闭；关闭时下载一律交给浏览器下载管理器。开启后仅桌面浏览器可选用，手机端仍使用浏览器原生下载）"
                         />
                       </Stack>
 

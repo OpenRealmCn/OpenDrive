@@ -30,6 +30,7 @@ export const DEFAULT_SITE_CONFIG: SiteConfig = {
   defaultViewMode: 'list',
   defaultUploadDriver: 'auto',
   defaultShareExpiryDays: 7,
+  concurrentDownloadAcceleration: false,
 };
 
 const VALID_THEME_MODES = new Set<ThemeMode>(['system', 'light', 'dark']);
@@ -71,6 +72,10 @@ export function sanitizeSiteConfig(raw: Partial<SiteConfig> | null | undefined, 
     raw.defaultUploadDriver && VALID_UPLOAD_DRIVERS.has(raw.defaultUploadDriver)
       ? raw.defaultUploadDriver
       : base.defaultUploadDriver;
+  const concurrentDownloadAcceleration =
+    typeof raw.concurrentDownloadAcceleration === 'boolean'
+      ? raw.concurrentDownloadAcceleration
+      : base.concurrentDownloadAcceleration === true;
   let defaultShareExpiryDays = base.defaultShareExpiryDays;
   if (raw.defaultShareExpiryDays === null) {
     defaultShareExpiryDays = null;
@@ -90,6 +95,7 @@ export function sanitizeSiteConfig(raw: Partial<SiteConfig> | null | undefined, 
     defaultViewMode,
     defaultUploadDriver,
     defaultShareExpiryDays,
+    concurrentDownloadAcceleration,
   };
 }
 

@@ -7,7 +7,10 @@ import {
   parseRetryAfterHeader,
   RateLimitedError,
 } from './errors';
+
 import type { ByteRange, DriverCapabilitiesV2, DriverContext, StorageDriverV2 } from './types';
+
+const GITHUB_DOWNLOAD_HEADER_TIMEOUT_MS = 20_000;
 
 export const GITHUB_CAPABILITIES: DriverCapabilitiesV2 = {
   uploadMode: 'proxy-chunk',
@@ -255,6 +258,26 @@ export class GitHubReleaseDriver implements StorageDriverV2 {
     await this.deleteObject({ storageKey: input.storageKey, chunks: input.chunks ?? [] });
   }
 
+  /** Fetch that fails fast with a clear error instead of hanging when GitHub / its CDN stalls. */
+  private async fetchWithTimeout(url: string, init: RequestInit, label: string): Promise<Response> {
+    try {
+      // Only the time-to-response-headers is bounded; the body stream itself is not aborted by this timer.
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), GITHUB_DOWNLOAD_HEADER_TIMEOUT_MS);
+      try {
+        return await this.fetchImpl(url, { ...init, signal: ctrl.signal });
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch (err) {
+      const name = err instanceof Error ? err.name : '';
+      if (name === 'AbortError') {
+        throw new DriverError('transient', label + ' 响应超时（' + GITHUB_DOWNLOAD_HEADER_TIMEOUT_MS / 1000 + ' 秒），请稍后重试', 504);
+      }
+      throw new DriverError('transient', label + ' 连接失败：' + (err instanceof Error ? err.message : String(err)), 502);
+    }
+  }
+
   async openDownloadStream(input: {
     file: { id: string; size: number; mime: string; storageKey: string };
     chunks: Array<{ chunkIndex: number; size: number; remoteId: string; remoteMeta?: string }>;
@@ -273,13 +296,13 @@ export class GitHubReleaseDriver implements StorageDriverV2 {
         const rangeHeader = `bytes=${slice.localStart}-${slice.localEnd}`;
 
         // Step 1: request asset API with Accept: application/octet-stream (manual redirect so we don't leak token to CDN)
-        const apiRes = await this.fetchImpl(assetUrl, {
+        const apiRes = await this.fetchWithTimeout(assetUrl, {
           headers: this.authHeaders({
             Accept: 'application/octet-stream',
             Range: rangeHeader,
           }),
           redirect: 'manual',
-        });
+        }, 'GitHub 附件接口');
 
         let dataRes: Response;
         if (apiRes.status === 301 || apiRes.status === 302 || apiRes.status === 303 || apiRes.status === 307 || apiRes.status === 308) {
@@ -288,9 +311,9 @@ export class GitHubReleaseDriver implements StorageDriverV2 {
             throw new DriverError('transient', 'GitHub 下载重定向缺少 Location 头', 502);
           }
           // Step 2: fetch signed CDN URL with Range and WITHOUT Authorization header
-          dataRes = await this.fetchImpl(location, {
+          dataRes = await this.fetchWithTimeout(location, {
             headers: { Range: rangeHeader },
-          });
+          }, 'GitHub 附件 CDN');
         } else {
           dataRes = apiRes;
         }

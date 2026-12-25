@@ -7,6 +7,7 @@ import {
 import { Hono } from 'hono';
 import { verifyDownloadParams, type DownloadDisposition } from '../crypto/hmac';
 import { getDriverForFile, getDriverForInstanceId } from '../drivers/router';
+import { DriverError } from '../drivers/errors';
 import { resolveContentOwnerId } from '../utils/dedup';
 import { verifyChunkTicket } from '../utils/downloadPlan';
 import type { Env } from '../env';
@@ -702,6 +703,9 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', downloadRateLimit, async (c) => {
   } catch (err) {
     downloadConcurrency.release(ip);
     console.error('Download stream error:', redactSensitiveError(err));
+    if (err instanceof DriverError) {
+      return jsonError(c, 'DOWNLOAD_ERROR', err.message || '上游存储读取失败，请稍后重试', err.status === 504 ? 504 : 502);
+    }
     return jsonError(c, 'DOWNLOAD_ERROR', '上游存储读取失败，请稍后重试', 502);
   }
 });

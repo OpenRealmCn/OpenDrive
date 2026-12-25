@@ -183,10 +183,15 @@ export async function startSwAcceleratedDownload(
   });
 
   const downloadUrl = `/__opendrive_dl/${encodeURIComponent(plan.planId)}`;
-  const iframe = document.createElement('iframe');
-  iframe.style.display = 'none';
-  iframe.src = downloadUrl;
-  document.body.appendChild(iframe);
+  // Anchor navigation: the SW responds with Content-Disposition: attachment,
+  // so the browser download manager takes over the streamed response.
+  const anchor = document.createElement('a');
+  anchor.href = downloadUrl;
+  anchor.rel = 'noopener';
+  anchor.style.display = 'none';
+  document.body.appendChild(anchor);
+  anchor.click();
+  const iframe = anchor;
 
   const started = await handshakePromise;
   if (!started) {

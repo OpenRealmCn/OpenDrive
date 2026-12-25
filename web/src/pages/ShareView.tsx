@@ -46,7 +46,8 @@ import { api, getProbedEndpoints, type ProbedEndpoint } from '../api/client';
 import { EndpointStatusBar } from '../components/EndpointStatusBar';
 import { FileIcon } from '../components/FileIcon';
 import { FilePreviewModal, type PreviewFileTarget } from '../components/FilePreviewModal';
-import { downloadSegmentedWithFailover, formatBytes } from '../download/downloader';
+import { formatBytes } from '../download/downloader';
+import { downloadViaBrowser } from '../download/nativeDownload';
 import { useAppTheme } from '../theme/ThemeContext';
 import { detectPreviewKind } from '../utils/preview';
 
@@ -209,15 +210,13 @@ export function ShareView({ token, onPreview }: Props) {
     setDownloadNote('正在获取下载链接...');
     setError('');
     try {
-      await downloadSegmentedWithFailover({
-        getDownloadUrl: (epId) =>
+      await downloadViaBrowser({
+        getDownloadUrl: () =>
           api.shares.publicDownloadUrl(token, {
             fileId,
-            endpointId: epId,
+            endpointId: selectedEndpointId || undefined,
           }),
-        endpoints,
-        preferredEndpointId: selectedEndpointId || undefined,
-        onProgress: (_l, _t, txt) => setDownloadNote(txt),
+        allowSwAcceleration: false,
       });
       await loadInfo(false);
     } catch (err) {
