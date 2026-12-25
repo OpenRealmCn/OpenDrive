@@ -215,11 +215,65 @@ export interface SignedPartUrl {
   url: string;
 }
 
+export type DownloadEndpointType = 'direct' | 'esa' | 'edgeone' | 'cdn-custom';
+export type CdnAuthType = 'A' | 'B' | 'C' | 'D' | 'none';
+export type DownloadEndpointSecretField =
+  | 'authKey'
+  | 'authKeyBackup'
+  | 'originAuthSecret'
+  | 'apiAccessKeyId'
+  | 'apiAccessKeySecret';
+
+export interface DownloadEndpointCdnConfig {
+  /** Cacheable path prefix (must start with '/c', default '/c') */
+  cachePathPrefix?: string;
+  /** URL authentication algorithm type */
+  authType?: CdnAuthType;
+  /** Query param name for auth token (Type A/D) */
+  authParam?: string;
+  /** Query param name for timestamp (Type D, default 't') */
+  timeParam?: string;
+  /** Timestamp format: Type D ('dec'|'hex'), ESA Type B ('unix'|'yyyyMMddHHmm') */
+  timestampFormat?: 'dec' | 'hex' | 'unix' | 'yyyyMMddHHmm';
+  /** Auth URL validity in seconds (default 1800) */
+  authTtlSec?: number;
+  /** Cache-Control max-age in seconds (default 2592000 = 30 days) */
+  cacheTtlSec?: number;
+  /** Custom back-to-origin auth header name (default 'X-OpenDrive-Origin-Auth') */
+  originAuthHeader?: string;
+  /** EdgeOne ZoneId or ESA SiteId */
+  zoneId?: string;
+  /** OpenAPI host (e.g. teo.tencentcloudapi.com or esa.cn-hangzhou.aliyuncs.com) */
+  apiEndpoint?: string;
+  /** Trigger CDN preheat automatically after upload completes */
+  autoPreheat?: boolean;
+  /** Max file size (bytes) eligible for auto-preheat (default 500 MiB) */
+  autoPreheatMaxBytes?: number;
+  /** Trigger CDN purge automatically when file is deleted */
+  autoPurgeOnDelete?: boolean;
+}
+
+export interface DownloadEndpointSecretStatus {
+  authKey?: SecretRefStatus;
+  authKeyBackup?: SecretRefStatus;
+  originAuthSecret?: SecretRefStatus;
+  apiAccessKeyId?: SecretRefStatus;
+  apiAccessKeySecret?: SecretRefStatus;
+}
+
+export interface DownloadEndpointSecretsInput {
+  authKey?: string | null;
+  authKeyBackup?: string | null;
+  originAuthSecret?: string | null;
+  apiAccessKeyId?: string | null;
+  apiAccessKeySecret?: string | null;
+}
+
 export interface DownloadUrlResponse {
   url: string;
   expiresAt: number;
   driver: DriverId;
-  mode: 'presigned' | 'proxy';
+  mode: 'presigned' | 'proxy' | 'cdn';
   size: number;
   name: string;
   mime: string;
@@ -236,6 +290,40 @@ export interface DownloadEndpoint {
   priority: number;
   monthlyQuotaBytes: number | null; // null = unlimited (e.g. dl-cf)
   isCdn?: boolean;
+  type?: DownloadEndpointType;
+  cdnConfig?: DownloadEndpointCdnConfig;
+  secretStatus?: DownloadEndpointSecretStatus;
+  /** Write-only when saving via admin API; never returned in responses */
+  secrets?: DownloadEndpointSecretsInput;
+}
+
+export interface CdnTestUrlResponse {
+  endpointId: string;
+  endpointType: DownloadEndpointType;
+  url: string;
+  cachePath: string;
+  sampleFileId: string;
+  sampleFileName: string;
+  isSyntheticSample: boolean;
+  originAuthHeader: string;
+  originAuthConfigured: boolean;
+  expiresAt: number;
+}
+
+export interface CdnPreheatItemResult {
+  endpointId: string;
+  endpointName: string;
+  endpointType: DownloadEndpointType;
+  ok: boolean;
+  taskId?: string;
+  requestId?: string;
+  errorCode?: string;
+  errorMessage?: string;
+  url?: string;
+}
+
+export interface CdnPreheatResponse {
+  results: CdnPreheatItemResult[];
 }
 
 export type ShareTargetType = 'file' | 'folder';

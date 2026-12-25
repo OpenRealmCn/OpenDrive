@@ -12,6 +12,12 @@ import { getDriverForFile } from '../drivers/router';
 import { buildDownloadPlan } from '../utils/downloadPlan';
 import { resolveUniqueFileName } from '../utils/filename';
 import { deleteFileWithRefCount } from '../utils/dedup';
+import {
+  buildSignedCdnUrlForFile,
+  isCdnAdapterType,
+  preheatSingleEndpoint,
+  triggerAutoPurgeOnDelete,
+} from '../cdn/preheat';
 import { isTruthyEnv, type Env } from '../env';
 import { requireAdmin } from '../middleware/auth';
 import {
@@ -122,6 +128,20 @@ fileRoutes.patch('/:id', async (c) => {
 
 fileRoutes.delete('/:id', async (c) => {
   const id = c.req.param('id');
+  const fileMeta = await c.env.DB.prepare(
+    `SELECT id, name, size, sha256, created_at, updated_at
+     FROM files WHERE id = ? AND deleted_at IS NULL`
+  )
+    .bind(id)
+    .first<{
+      id: string;
+      name: string;
+      size: number;
+      sha256: string | null;
+      created_at: number;
+      updated_at: number;
+    }>();
+
   const result = await deleteFileWithRefCount(c.env, id);
   if (!result.found) {
     return jsonError(c, 'NOT_FOUND', '文件不存在', 404);
@@ -131,6 +151,17 @@ fileRoutes.delete('/:id', async (c) => {
     workerRequests: 1,
     r2ClassA: result.driver === 'r2' && result.blobDeleted ? 1 : 0,
   }).catch(() => {});
+
+  if (fileMeta) {
+    let waitUntilFn: ((p: Promise<unknown>) => void) | undefined;
+    try {
+      const ctx = c.executionCtx;
+      waitUntilFn = (p) => ctx.waitUntil(p);
+    } catch {
+      // selfhost
+    }
+    await triggerAutoPurgeOnDelete(c.env, fileMeta, waitUntilFn);
+  }
 
   await audit(c, 'file.delete', id, { driver: result.driver, blobDeleted: result.blobDeleted });
   return jsonOk(c, { deleted: true, id });
@@ -143,8 +174,11 @@ export async function issueDownloadUrlForFile(
     name: string;
     size: number;
     mime: string;
+    sha256?: string | null;
     driver: DriverId;
     storage_key: string | null;
+    created_at?: number | null;
+    updated_at?: number | null;
   },
   opts: {
     endpointId?: string;
@@ -160,6 +194,34 @@ export async function issueDownloadUrlForFile(
   const highRisk =
     isHighRiskInlineFilename(file.name) ||
     isHighRiskInlineMime(file.mime) && Boolean(file.mime);
+
+  const [endpoints, monthly] = await Promise.all([
+    getConfiguredEndpoints(env),
+    getMonthlyQuota(env.DB),
+  ]);
+  const available = filterAvailableEndpoints(endpoints, monthly.cdnEgressBytes);
+  const chosen =
+    (opts.endpointId ? available.find((e) => e.id === opts.endpointId) : undefined) ??
+    available[0];
+
+  // If a CDN adapter node (ESA / EdgeOne / cdn-custom) is selected for attachment downloads,
+  // issue a cacheable CDN-authenticated URL directly.
+  if (!opts.inline && chosen && isCdnAdapterType(chosen.type)) {
+    const { signedUrl, expiresAt } = await buildSignedCdnUrlForFile(env, chosen, file);
+    await recordQuotaDelta(env.DB, { workerRequests: 1 }).catch(() => {});
+    return {
+      url: signedUrl,
+      expiresAt,
+      driver: file.driver,
+      mode: 'cdn',
+      size: file.size,
+      name: file.name,
+      mime: file.mime,
+      segmentedRecommended: false,
+      maxSingleRequestBytes: Number.MAX_SAFE_INTEGER,
+      endpointId: chosen.id,
+    };
+  }
 
   if (file.driver === 'r2' && !isTruthyEnv(env.LOCAL_STORAGE) && !highRisk) {
     const r2Mode = await getEffectiveR2DownloadMode(env);
@@ -190,14 +252,6 @@ export async function issueDownloadUrlForFile(
   }
 
   // Proxy download mode (Telegram always, or R2 when R2_DOWNLOAD_MODE=proxy)
-  const [endpoints, monthly] = await Promise.all([
-    getConfiguredEndpoints(env),
-    getMonthlyQuota(env.DB),
-  ]);
-  const available = filterAvailableEndpoints(endpoints, monthly.cdnEgressBytes);
-  const chosen =
-    (opts.endpointId ? available.find((e) => e.id === opts.endpointId) : undefined) ??
-    available[0];
 
   const baseUrl = (
     chosen?.baseUrl ||
@@ -252,7 +306,7 @@ export async function issueDownloadUrlForFile(
 fileRoutes.post('/:id/download-url', async (c) => {
   const id = c.req.param('id');
   const file = await c.env.DB.prepare(
-    `SELECT id, name, size, mime, driver, storage_key
+    `SELECT id, name, size, mime, sha256, driver, storage_key, created_at, updated_at
      FROM files WHERE id = ? AND status = 'ready' AND deleted_at IS NULL`
   )
     .bind(id)
@@ -261,8 +315,11 @@ fileRoutes.post('/:id/download-url', async (c) => {
       name: string;
       size: number;
       mime: string;
+      sha256: string | null;
       driver: DriverId;
       storage_key: string | null;
+      created_at: number;
+      updated_at: number;
     }>();
 
   if (!file) {
@@ -311,7 +368,10 @@ fileRoutes.post('/:id/download-plan', async (c) => {
     return jsonError(c, 'NOT_FOUND', '文件不存在', 404);
   }
 
-  const body = (await c.req.json().catch(() => null)) as { concurrency?: number } | null;
+  const body = (await c.req.json().catch(() => null)) as {
+    concurrency?: number;
+    endpointId?: string;
+  } | null;
   const reqUrl = new URL(c.req.url);
   const baseOrigin =
     (c.env.DEFAULT_DL_ORIGIN || '').replace(/\/+$/, '') || reqUrl.origin;
@@ -319,8 +379,47 @@ fileRoutes.post('/:id/download-plan', async (c) => {
   const plan = await buildDownloadPlan(c.env, file, {
     baseOrigin,
     concurrency: body?.concurrency,
+    endpointId: body?.endpointId,
   });
 
   await recordQuotaDelta(c.env.DB, { workerRequests: 1 }).catch(() => {});
   return jsonOk(c, plan);
+});
+
+fileRoutes.post('/:id/preheat', async (c) => {
+  const id = c.req.param('id');
+  const file = await c.env.DB.prepare(
+    `SELECT id, name, size, sha256, created_at, updated_at
+     FROM files WHERE id = ? AND status = 'ready' AND deleted_at IS NULL`
+  )
+    .bind(id)
+    .first<{
+      id: string;
+      name: string;
+      size: number;
+      sha256: string | null;
+      created_at: number;
+      updated_at: number;
+    }>();
+
+  if (!file) {
+    return jsonError(c, 'NOT_FOUND', '文件不存在', 404);
+  }
+
+  const body = (await c.req.json().catch(() => null)) as { endpointId?: string } | null;
+  const endpoints = await getConfiguredEndpoints(c.env);
+  const targets = body?.endpointId
+    ? endpoints.filter((e) => e.id === body.endpointId)
+    : endpoints.filter((e) => e.enabled && (e.type === 'esa' || e.type === 'edgeone'));
+
+  if (targets.length === 0) {
+    return jsonError(c, 'NO_CDN_ENDPOINT', '没有可用的 ESA 或 EdgeOne 加速节点', 400);
+  }
+
+  const results = await Promise.all(
+    targets.map((ep) => preheatSingleEndpoint(c.env, ep, file, { trigger: 'manual' }))
+  );
+
+  await recordQuotaDelta(c.env.DB, { workerRequests: 1 }).catch(() => {});
+  return jsonOk(c, { results });
 });

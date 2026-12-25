@@ -256,6 +256,7 @@ export async function createSelfHostRuntime(opts?: {
       pathname.startsWith('/api/') ||
       pathname === '/api' ||
       pathname.startsWith('/d/') ||
+      pathname.startsWith('/c/') ||
       pathname === '/dav' ||
       pathname.startsWith('/dav/')
     ) {

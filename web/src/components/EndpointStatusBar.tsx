@@ -139,7 +139,20 @@ export function EndpointStatusBar({
                   {isSelected ? <CheckIcon fontSize="small" color="primary" /> : null}
                 </ListItemIcon>
                 <ListItemText
-                  primary={ep.name}
+                  primary={
+                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75 }}>
+                      <span>{ep.name}</span>
+                      {ep.type && ep.type !== 'direct' && (
+                        <Chip
+                          size="small"
+                          label={ep.type === 'esa' ? 'ESA' : ep.type === 'edgeone' ? 'EdgeOne' : 'CDN'}
+                          color="info"
+                          variant="outlined"
+                          sx={{ height: 18, fontSize: '0.65rem' }}
+                        />
+                      )}
+                    </Box>
+                  }
                   secondary={ep.baseUrl}
                   slotProps={{ primary: { variant: 'body2', noWrap: true, sx: { fontWeight: 500 } }, secondary: { variant: 'caption', noWrap: true } }}
                 />

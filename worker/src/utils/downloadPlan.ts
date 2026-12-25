@@ -5,6 +5,8 @@ import type { Env } from '../env';
 import { isTruthyEnv } from '../env';
 import { resolveContentOwnerId } from './dedup';
 import { isHighRiskInlineFilename } from './range';
+import { buildSignedCdnUrlForFile, isCdnAdapterType } from '../cdn/preheat';
+import { filterAvailableEndpoints, getConfiguredEndpoints, getMonthlyQuota } from './quota';
 
 export const DOWNLOAD_PLAN_TTL_SEC = 300; // 5 minutes short TTL
 export const R2_DIRECT_SEGMENT_SIZE = 16 * 1024 * 1024; // 16 MiB segments for parallel Range fetches
@@ -88,11 +90,48 @@ export async function buildDownloadPlan(
     baseOrigin: string;
     shareToken?: string;
     concurrency?: number;
+    endpointId?: string;
   }
 ): Promise<DownloadPlan> {
   const ownerId = resolveContentOwnerId(file);
   const driver = await getDriverForFile(env, file);
   const expiresAt = Date.now() + DOWNLOAD_PLAN_TTL_SEC * 1000;
+  const [endpoints, monthly] = await Promise.all([
+    getConfiguredEndpoints(env),
+    getMonthlyQuota(env.DB),
+  ]);
+  const available = filterAvailableEndpoints(endpoints, monthly.cdnEgressBytes);
+  const chosenEp =
+    (options.endpointId ? available.find((e) => e.id === options.endpointId) : undefined) ??
+    available[0];
+
+  if (chosenEp && isCdnAdapterType(chosenEp.type)) {
+    const { signedUrl, expiresAt: cdnExpiresAt } = await buildSignedCdnUrlForFile(env, chosenEp, file);
+    const cdnSegments: DownloadPlanSegment[] = [];
+    if (file.size === 0) {
+      cdnSegments.push({ index: 0, start: 0, end: -1, url: signedUrl, direct: true, expiresAt: cdnExpiresAt });
+    } else {
+      let segIdx = 0;
+      for (let start = 0; start < file.size; start += R2_DIRECT_SEGMENT_SIZE) {
+        const end = Math.min(file.size - 1, start + R2_DIRECT_SEGMENT_SIZE - 1);
+        cdnSegments.push({ index: segIdx++, start, end, url: signedUrl, direct: true, expiresAt: cdnExpiresAt });
+      }
+    }
+    return {
+      planId: crypto.randomUUID(),
+      fileId: file.id,
+      name: file.name,
+      size: file.size,
+      mime: file.mime || 'application/octet-stream',
+      sha256: file.sha256,
+      driver: file.driver,
+      storageId: file.storage_id ?? null,
+      concurrency: Math.max(1, Math.min(6, options.concurrency ?? 4)),
+      segments: cdnSegments,
+      expiresAt: cdnExpiresAt,
+    };
+  }
+
   const origin = options.baseOrigin.replace(/\/+$/, '');
   const planId = crypto.randomUUID();
 

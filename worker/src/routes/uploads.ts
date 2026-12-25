@@ -1,4 +1,5 @@
 import { audit } from '../utils/audit';
+import { triggerAutoPreheat } from '../cdn/preheat';
 import {
   R2_DEFAULT_CHUNK_SIZE,
   R2_MAX_SIGN_PARTS,
@@ -874,6 +875,26 @@ uploadRoutes.post('/:sessionId/complete', async (c) => {
       driver: file.driver,
     }),
   ]);
+
+  let waitUntilFn: ((p: Promise<unknown>) => void) | undefined;
+  try {
+    const ctx = c.executionCtx;
+    waitUntilFn = (p) => ctx.waitUntil(p);
+  } catch {
+    // selfhost
+  }
+  await triggerAutoPreheat(
+    c.env,
+    {
+      id: file.id,
+      name: file.name,
+      size: file.size,
+      sha256: finalSha256,
+      created_at: file.created_at,
+      updated_at: now,
+    },
+    waitUntilFn
+  );
 
   return jsonOk(c, {
     id: file.id,

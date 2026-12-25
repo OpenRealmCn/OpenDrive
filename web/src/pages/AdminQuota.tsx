@@ -71,6 +71,7 @@ import LinkIcon from '@mui/icons-material/Link';
 import { AdminAuditPanel } from '../components/AdminAuditPanel';
 import { AdminOpsPanel } from '../components/AdminOpsPanel';
 import { AdminSecurityPanel } from '../components/AdminSecurityPanel';
+import { AdminEndpointsPanel } from '../components/AdminEndpointsPanel';
 import { AdminSharesPanel } from '../components/AdminSharesPanel';
 import { AdminStoragesPanel } from '../components/AdminStoragesPanel';
 import { AppShell, type NavSection } from '../components/AppShell';
@@ -1114,126 +1115,12 @@ export function AdminQuota({ initialTab = 'overview', onNavigate, onLoggedOut }:
 
               {/* TAB 4: Download Endpoints */}
               {tab === 'endpoints' && (
-                <Stack spacing={2}>
-                  <Stack direction="row" sx={{ gap: 1, alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap' }}>
-                    <Box>
-                      <Typography variant="h6">下载加速节点</Typography>
-                      <Typography variant="body2" color="text.secondary">
-                        支持配置默认 Cloudflare 节点以及已备案域名的 EdgeOne / ESA 国内加速节点（优先级数值越小越优先）
-                      </Typography>
-                    </Box>
-                    <Stack direction="row" spacing={1}>
-                      <Button
-                        variant="outlined"
-                        size="small"
-                        startIcon={<SpeedIcon />}
-                        disabled={probingAll}
-                        onClick={() => void probeAllEndpoints()}
-                      >
-                        {probingAll ? '测速中...' : '全部测速'}
-                      </Button>
-                      <Button
-                        variant="contained"
-                        size="small"
-                        startIcon={<AddIcon />}
-                        onClick={openAddEndpoint}
-                      >
-                        添加节点
-                      </Button>
-                    </Stack>
-                  </Stack>
-
-                  {endpoints.map((ep, idx) => {
-                    const probed = probeMap[ep.id];
-                    const isDefault =
-                      ep.priority === Math.min(...endpoints.map((x) => x.priority));
-                    return (
-                      <Card key={`${ep.id}-${idx}`}>
-                        <CardContent sx={{ p: 2.25 }}>
-                          <Stack
-                            direction={{ xs: 'column', sm: 'row' }}
-                            spacing={1.5} sx={{ alignItems: { xs: 'flex-start', sm: 'center' }, justifyContent: 'space-between' }}
-                          >
-                            <Box sx={{ minWidth: 0 }}>
-                              <Stack direction="row" spacing={1} sx={{ gap: 0.75, alignItems: 'center', flexWrap: 'wrap' }}>
-                                <Typography variant="subtitle1">{ep.name}</Typography>
-                                {isDefault && (
-                                  <Chip size="small" label="默认优先" color="primary" sx={{ height: 20 }} />
-                                )}
-                                {ep.isCdn && (
-                                  <Chip size="small" label="CDN 节点" variant="outlined" sx={{ height: 20 }} />
-                                )}
-                                {probed && (
-                                  <Chip
-                                    size="small"
-                                    label={
-                                      probed.healthy && probed.latencyMs !== null
-                                        ? `${probed.latencyMs}ms`
-                                        : '离线'
-                                    }
-                                    color={
-                                      probed.healthy
-                                        ? probed.latencyMs !== null && probed.latencyMs < 350
-                                          ? 'success'
-                                          : 'warning'
-                                        : 'error'
-                                    }
-                                    variant="outlined"
-                                    sx={{ height: 20 }}
-                                  />
-                                )}
-                              </Stack>
-                              <Typography variant="body2" color="text.secondary" sx={{ mt: 0.25 }}>
-                                {ep.baseUrl}
-                              </Typography>
-                              <Typography variant="caption" color="text.secondary">
-                                ID: {ep.id} · 优先级: {ep.priority} · 月配额:{' '}
-                                {ep.monthlyQuotaBytes ? formatBytes(ep.monthlyQuotaBytes) : '不限'}
-                              </Typography>
-                            </Box>
-
-                            <Stack direction="row" spacing={0.5} sx={{ alignItems: 'center' }}>
-                              <Tooltip title="测速">
-                                <IconButton size="small" onClick={() => void probeEndpoint(ep)}>
-                                  <SpeedIcon fontSize="small" />
-                                </IconButton>
-                              </Tooltip>
-                              {!isDefault && (
-                                <Tooltip title="设为默认优先">
-                                  <IconButton size="small" onClick={() => handleSetDefaultEndpoint(idx)}>
-                                    <StarOutlineIcon fontSize="small" />
-                                  </IconButton>
-                                </Tooltip>
-                              )}
-                              <Tooltip title="编辑">
-                                <IconButton size="small" onClick={() => openEditEndpoint(idx)}>
-                                  <EditOutlinedIcon fontSize="small" />
-                                </IconButton>
-                              </Tooltip>
-                              <Tooltip title={endpoints.length <= 1 ? '至少保留一个节点' : '删除'}>
-                                <span>
-                                  <IconButton
-                                    size="small"
-                                    color="error"
-                                    disabled={endpoints.length <= 1}
-                                    onClick={() => handleDeleteEndpoint(idx)}
-                                  >
-                                    <DeleteOutlineIcon fontSize="small" />
-                                  </IconButton>
-                                </span>
-                              </Tooltip>
-                              <Switch
-                                size="small"
-                                checked={ep.enabled}
-                                onChange={() => handleToggleEndpoint(idx)}
-                              />
-                            </Stack>
-                          </Stack>
-                        </CardContent>
-                      </Card>
-                    );
-                  })}
-                </Stack>
+                <AdminEndpointsPanel
+                  endpoints={endpoints}
+                  saving={saving}
+                  onSaveEndpoints={saveEndpoints}
+                  onNotify={(msg) => setSnack(msg)}
+                />
               )}
 
               {/* TAB 5: Shares & Security */}

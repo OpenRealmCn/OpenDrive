@@ -11,6 +11,9 @@ import type {
   ShareStatsResponse,
   ShareTargetType,
   ApiResponse,
+  CdnPreheatItemResult,
+  CdnPreheatResponse,
+  CdnTestUrlResponse,
   DownloadEndpoint,
   DownloadUrlResponse,
   FileItem,
@@ -149,10 +152,18 @@ export const api = {
         method: 'PATCH',
         body: JSON.stringify(payload),
       }),
-    downloadPlan: (id: string, concurrency?: number) =>
+    downloadPlan: (id: string, concurrency?: number, endpointId?: string) =>
       apiFetch<DownloadPlan>(`/api/files/${encodeURIComponent(id)}/download-plan`, {
         method: 'POST',
-        body: JSON.stringify(concurrency ? { concurrency } : {}),
+        body: JSON.stringify({
+          ...(concurrency ? { concurrency } : {}),
+          ...(endpointId ? { endpointId } : {}),
+        }),
+      }),
+    preheat: (id: string, endpointId?: string) =>
+      apiFetch<CdnPreheatResponse>(`/api/files/${encodeURIComponent(id)}/preheat`, {
+        method: 'POST',
+        body: JSON.stringify(endpointId ? { endpointId } : {}),
       }),
     delete: (id: string) =>
       apiFetch<{ deleted: boolean }>(`/api/files/${encodeURIComponent(id)}`, {
@@ -446,6 +457,22 @@ export const api = {
         method: 'PUT',
         body: JSON.stringify(payload),
       }),
+    testEndpointUrl: (endpointId: string, fileId?: string) =>
+      apiFetch<CdnTestUrlResponse>(
+        `/api/admin/endpoints/${encodeURIComponent(endpointId)}/test-url`,
+        {
+          method: 'POST',
+          body: JSON.stringify(fileId ? { fileId } : {}),
+        }
+      ),
+    testEndpointPreheat: (endpointId: string, fileId?: string) =>
+      apiFetch<CdnPreheatItemResult>(
+        `/api/admin/endpoints/${encodeURIComponent(endpointId)}/test-preheat`,
+        {
+          method: 'POST',
+          body: JSON.stringify(fileId ? { fileId } : {}),
+        }
+      ),
   },
   webdav: {
     getConfig: () => apiFetch<WebDavConfig>('/api/admin/webdav'),

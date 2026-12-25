@@ -945,8 +945,11 @@ publicShareRoutes.post('/:token/download-url', async (c) => {
     name: string;
     size: number;
     mime: string;
+    sha256?: string | null;
     driver: DriverId;
     storage_key: string | null;
+    created_at?: number | null;
+    updated_at?: number | null;
   };
 
   if (row.target_type === 'folder') {
@@ -955,7 +958,7 @@ publicShareRoutes.post('/:token/download-url', async (c) => {
       return jsonError(c, 'INVALID_INPUT', '请指定要下载的文件 ID', 400);
     }
     const f = await c.env.DB.prepare(
-      `SELECT id, folder_id, name, size, mime, driver, storage_key
+      `SELECT id, folder_id, name, size, mime, sha256, driver, storage_key, created_at, updated_at
        FROM files WHERE id = ? AND status = 'ready' AND deleted_at IS NULL`
     )
       .bind(requestedFileId)
@@ -965,8 +968,11 @@ publicShareRoutes.post('/:token/download-url', async (c) => {
         name: string;
         size: number;
         mime: string;
+        sha256: string | null;
         driver: DriverId;
         storage_key: string | null;
+        created_at: number;
+        updated_at: number;
       }>();
     if (!f) {
       return jsonError(c, 'NOT_FOUND', '文件不存在', 404);
@@ -980,13 +986,21 @@ publicShareRoutes.post('/:token/download-url', async (c) => {
     }
     targetFile = f;
   } else {
+    const fMeta = await c.env.DB.prepare(
+      'SELECT sha256, created_at, updated_at FROM files WHERE id = ?'
+    )
+      .bind(row.file_id)
+      .first<{ sha256: string | null; created_at: number; updated_at: number }>();
     targetFile = {
       id: row.file_id,
       name: row.file_name || 'file',
       size: row.file_size ?? 0,
       mime: row.file_mime || 'application/octet-stream',
+      sha256: fMeta?.sha256 ?? null,
       driver: row.file_driver || 'r2',
       storage_key: row.file_storage_key,
+      created_at: fMeta?.created_at ?? null,
+      updated_at: fMeta?.updated_at ?? null,
     };
   }
 
@@ -1137,6 +1151,7 @@ publicShareRoutes.post('/:token/download-plan', async (c) => {
     baseOrigin,
     shareToken: token,
     concurrency: body?.concurrency,
+    endpointId: (body as { endpointId?: string } | null)?.endpointId,
   });
 
   await c.env.DB.prepare(

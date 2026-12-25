@@ -15,6 +15,7 @@ import {
 } from '@shared/types';
 import { parseTelegramBotPool } from '../drivers/telegram';
 import { getDedupStats } from './dedup';
+import { getEndpointSecretStatuses } from '../cdn/secrets';
 import type { Env } from '../env';
 import { isTruthyEnv, parseIntEnv } from '../env';
 
@@ -324,10 +325,14 @@ export function getDefaultEndpoints(env: Env): DownloadEndpoint[] {
 export async function getConfiguredEndpoints(env: Env): Promise<DownloadEndpoint[]> {
   const stored = await getSetting<DownloadEndpoint[] | null>(env.DB, 'download_endpoints', null);
   if (Array.isArray(stored) && stored.length > 0) {
-    return stored.map((ep) => ({
-      ...ep,
-      baseUrl: ep.baseUrl.replace(/\/+$/, ''),
-    }));
+    return stored.map((ep) => {
+      const { secrets: _dropSecrets, secretStatus: _dropStatus, ...rest } = ep;
+      return {
+        ...rest,
+        type: ep.type || 'direct',
+        baseUrl: ep.baseUrl.replace(/\/+$/, ''),
+      };
+    });
   }
   return getDefaultEndpoints(env);
 }
@@ -471,7 +476,15 @@ export async function buildQuotaStatus(env: Env, now = new Date()): Promise<Quot
     return acc;
   }, 0);
 
-  const dedupStats = await getDedupStats(env.DB, uploadConfig.instantUploadEnabled);
+  const [dedupStats, secretStatusMap] = await Promise.all([
+    getDedupStats(env.DB, uploadConfig.instantUploadEnabled),
+    getEndpointSecretStatuses(env, endpoints.map((e) => e.id)),
+  ]);
+  const endpointsWithStatus: DownloadEndpoint[] = endpoints.map((ep) => ({
+    ...ep,
+    type: ep.type || 'direct',
+    secretStatus: secretStatusMap.get(ep.id),
+  }));
 
   return {
     dateUtc,
@@ -479,7 +492,7 @@ export async function buildQuotaStatus(env: Env, now = new Date()): Promise<Quot
     readOnlyCircuitBreaker: readOnly,
     r2DownloadMode,
     publicShareCacheEnabled: publicShareCache,
-    endpoints,
+    endpoints: endpointsWithStatus,
     metrics: {
       workerRequestsToday: computeMetric(
         Number(todayRow?.worker_requests ?? 0),

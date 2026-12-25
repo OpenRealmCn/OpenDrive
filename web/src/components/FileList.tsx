@@ -1,4 +1,5 @@
 import type { FileItem, FileViewMode, FolderItem } from '@shared/types';
+import BoltOutlinedIcon from '@mui/icons-material/BoltOutlined';
 import CloudOffOutlinedIcon from '@mui/icons-material/CloudOffOutlined';
 import DeleteOutlineIcon from '@mui/icons-material/DeleteOutlined';
 import DownloadOutlinedIcon from '@mui/icons-material/DownloadOutlined';
@@ -49,6 +50,7 @@ interface Props {
   onPreviewFile?: (file: FileItem) => void;
   onDownloadFile: (file: FileItem) => void;
   onShareFile: (file: FileItem) => void;
+  onPreheatFile?: (file: FileItem) => void;
   onRenameFile: (file: FileItem) => void;
   onMoveFile: (file: FileItem) => void;
   onDeleteFile: (file: FileItem) => void;
@@ -92,6 +94,7 @@ export function FileList({
   onPreviewFile,
   onDownloadFile,
   onShareFile,
+  onPreheatFile,
   onRenameFile,
   onMoveFile,
   onDeleteFile,
@@ -506,6 +509,20 @@ export function FileList({
               </ListItemIcon>
               <ListItemText>创建分享</ListItemText>
             </MenuItem>
+            {onPreheatFile && (
+              <MenuItem
+                onClick={() => {
+                  const item = menuState.target.item as FileItem;
+                  closeMenu();
+                  onPreheatFile(item);
+                }}
+              >
+                <ListItemIcon>
+                  <BoltOutlinedIcon fontSize="small" />
+                </ListItemIcon>
+                <ListItemText>预热到 CDN</ListItemText>
+              </MenuItem>
+            )}
             <MenuItem
               onClick={() => {
                 const item = menuState.target.item as FileItem;

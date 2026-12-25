@@ -10,6 +10,7 @@ import { adminRoutes } from './routes/admin';
 import { storageAdminRoutes } from './routes/storages';
 import { authRoutes } from './routes/auth';
 import { downloadRoutes } from './routes/download';
+import { cdnOriginRoutes } from './routes/cdnOrigin';
 import { fileRoutes } from './routes/files';
 import { folderRoutes } from './routes/folders';
 import { opsRoutes } from './routes/ops';
@@ -95,7 +96,16 @@ app.get('/api/config/endpoints', async (c) => {
     getConfiguredEndpoints(c.env),
     getMonthlyQuota(c.env.DB),
   ]);
-  const available = filterAvailableEndpoints(endpoints, monthly.cdnEgressBytes);
+  const available = filterAvailableEndpoints(endpoints, monthly.cdnEgressBytes).map((ep) => ({
+    id: ep.id,
+    name: ep.name,
+    baseUrl: ep.baseUrl,
+    enabled: ep.enabled,
+    priority: ep.priority,
+    monthlyQuotaBytes: ep.monthlyQuotaBytes,
+    isCdn: ep.isCdn,
+    type: ep.type || 'direct',
+  }));
   return jsonOk(c, { endpoints: available });
 });
 
@@ -126,9 +136,11 @@ app.route('/api/admin', opsRoutes);
 app.route('/api/admin', adminRoutes);
 app.route('/api/offline', offlineRoutes);
 
-// Mount data plane download route (enforce Worker daily hard circuit breaker)
+// Mount data plane download routes (enforce Worker daily hard circuit breaker)
 app.use('/d/*', quotaGuard);
 app.route('/d', downloadRoutes);
+app.use('/c/*', quotaGuard);
+app.route('/c', cdnOriginRoutes);
 
 // Mount WebDAV (RFC 4918)
 app.use('/dav', quotaGuard);
