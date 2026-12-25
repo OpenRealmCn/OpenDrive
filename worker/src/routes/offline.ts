@@ -1,3 +1,4 @@
+import { enforceUploadChoice, UploadChoiceError } from '../drivers/uploadChoice';
 import type { OfflineConfig, UploadDriverChoice } from '@shared/types';
 import { Hono } from 'hono';
 import { isTruthyEnv, type Env } from '../env';
@@ -85,8 +86,19 @@ offlineRoutes.post('/', async (c) => {
     }
   }
 
-  const driverChoice: UploadDriverChoice =
+  let driverChoice: UploadDriverChoice =
     body?.driver === 'r2' || body?.driver === 'telegram' ? body.driver : 'auto';
+  try {
+    const enforced = await enforceUploadChoice(c.env, (body ?? {}) as Record<string, unknown>);
+    if (enforced.routeId) driverChoice = `rule:${enforced.routeId}`;
+    else if (enforced.storageId) driverChoice = `storage:${enforced.storageId}`;
+    else driverChoice = 'auto';
+  } catch (err) {
+    if (err instanceof UploadChoiceError) {
+      return jsonError(c, err.code, err.message, err.status);
+    }
+    throw err;
+  }
 
   const config = await getOfflineConfig(c.env.DB);
   const activeRes = await c.env.DB.prepare(

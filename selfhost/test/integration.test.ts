@@ -94,7 +94,7 @@ describe('Cross-feature integration (dedup + WebDAV + share preview + audit + ba
             size: content.length,
             mime: 'text/plain',
             sha256,
-            driver: 'r2',
+            // driver omitted: switches default off => automatic routing
           }),
         })
       );

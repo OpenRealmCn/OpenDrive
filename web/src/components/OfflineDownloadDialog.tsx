@@ -14,9 +14,7 @@ import DialogTitle from '@mui/material/DialogTitle';
 import Divider from '@mui/material/Divider';
 import IconButton from '@mui/material/IconButton';
 import LinearProgress from '@mui/material/LinearProgress';
-import MenuItem from '@mui/material/MenuItem';
 import Paper from '@mui/material/Paper';
-import Select from '@mui/material/Select';
 import Stack from '@mui/material/Stack';
 import TextField from '@mui/material/TextField';
 import Tooltip from '@mui/material/Tooltip';
@@ -24,6 +22,7 @@ import Typography from '@mui/material/Typography';
 import type { OfflineConfig, OfflineJobItem, UploadDriverChoice } from '@shared/types';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
+import { UploadChoiceSelect, uploadChoiceFields, useUploadChoiceOptions } from './UploadChoiceSelect';
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -67,7 +66,8 @@ export function OfflineDownloadDialog({
 }) {
   const [urlsText, setUrlsText] = useState('');
   const [fileName, setFileName] = useState('');
-  const [driver, setDriver] = useState<UploadDriverChoice>(defaultDriver);
+  const uploadChoice = useUploadChoiceOptions();
+  const driver: UploadDriverChoice = uploadChoice.choice;
   const [jobs, setJobs] = useState<OfflineJobItem[]>([]);
   const [config, setConfig] = useState<OfflineConfig | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -78,9 +78,7 @@ export function OfflineDownloadDialog({
   const completedIdsRef = useRef<Set<string>>(new Set());
   const tickingRef = useRef(false);
 
-  useEffect(() => {
-    setDriver(defaultDriver);
-  }, [defaultDriver]);
+
 
   const updateJobsState = useCallback(
     (nextJobs: OfflineJobItem[]) => {
@@ -168,7 +166,7 @@ export function OfflineDownloadDialog({
         urls: parsedUrls,
         fileName: parsedUrls.length === 1 && fileName.trim() ? fileName.trim() : undefined,
         folderId: currentFolderId,
-        driver,
+        ...uploadChoiceFields(driver),
       });
       setUrlsText('');
       setFileName('');
@@ -258,16 +256,11 @@ export function OfflineDownloadDialog({
                   onChange={(e) => setFileName(e.target.value)}
                   sx={{ flex: 1 }}
                 />
-                <Select
-                  size="small"
-                  value={driver}
-                  onChange={(e) => setDriver(e.target.value as UploadDriverChoice)}
-                  sx={{ minWidth: 130 }}
-                >
-                  <MenuItem value="auto">自动分流</MenuItem>
-                  <MenuItem value="r2">R2 / 本地</MenuItem>
-                  <MenuItem value="telegram">Telegram</MenuItem>
-                </Select>
+                <UploadChoiceSelect
+                  data={uploadChoice.data}
+                  choice={uploadChoice.choice}
+                  onChange={uploadChoice.setChoice}
+                />
                 <Button
                   type="submit"
                   variant="contained"

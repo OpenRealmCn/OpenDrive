@@ -165,6 +165,8 @@ export async function toPublicStorageInstance(
     healthMessage: row.health_message,
     healthCheckedAt: row.health_checked_at,
     isBuiltin: BUILTIN_INSTANCE_IDS.has(row.id),
+    frontendSelectable: (row as StorageInstanceRow & { frontend_selectable?: number | null }).frontend_selectable === 1,
+    frontendLabel: (row as StorageInstanceRow & { frontend_label?: string | null }).frontend_label ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -341,6 +343,9 @@ export async function listStorageRoutes(db: D1Database): Promise<StorageRouteRul
         target_instance_ids: string;
         created_at: number;
         updated_at: number;
+        frontend_selectable?: number | null;
+        frontend_label?: string | null;
+        frontend_description?: string | null;
       }>();
     return (res.results ?? []).map((r) => {
       let match: StorageRouteMatch & { name?: string } = {};
@@ -364,6 +369,9 @@ export async function listStorageRoutes(db: D1Database): Promise<StorageRouteRul
         name,
         match: pureMatch,
         targetInstanceIds: targets,
+        frontendSelectable: r.frontend_selectable === 1,
+        ...(r.frontend_label ? { frontendLabel: r.frontend_label } : {}),
+        ...(r.frontend_description ? { frontendDescription: r.frontend_description } : {}),
         createdAt: r.created_at,
         updatedAt: r.updated_at,
       };
@@ -381,18 +389,29 @@ export async function replaceStorageRoutes(
     enabled: boolean;
     match: StorageRouteMatch;
     targetInstanceIds: string[];
+    frontendSelectable?: boolean;
+    frontendLabel?: string;
+    frontendDescription?: string;
   }>
 ): Promise<StorageRouteRule[]> {
   const now = Date.now();
+  // Preserve frontend-selectable metadata for rules that are re-saved without those fields.
+  const previous = new Map<string, StorageRouteRule>();
+  for (const r of await listStorageRoutes(db)) previous.set(r.id, r);
+
   const stmts: D1PreparedStatement[] = [db.prepare('DELETE FROM storage_routes')];
   rules.forEach((rule, idx) => {
     const id = rule.id?.trim() || crypto.randomUUID();
+    const prev = previous.get(id);
+    const selectable = rule.frontendSelectable ?? prev?.frontendSelectable ?? false;
+    const label = (rule.frontendLabel ?? prev?.frontendLabel ?? '').trim().slice(0, 60) || null;
+    const description = (rule.frontendDescription ?? prev?.frontendDescription ?? '').trim().slice(0, 200) || null;
     const matchPayload = rule.name ? { ...rule.match, name: rule.name } : rule.match;
     stmts.push(
       db
         .prepare(
-          `INSERT INTO storage_routes (id, position, enabled, match_json, target_instance_ids, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`
+          `INSERT INTO storage_routes (id, position, enabled, match_json, target_instance_ids, frontend_selectable, frontend_label, frontend_description, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .bind(
           id,
@@ -400,6 +419,9 @@ export async function replaceStorageRoutes(
           rule.enabled ? 1 : 0,
           JSON.stringify(matchPayload),
           JSON.stringify(rule.targetInstanceIds),
+          selectable ? 1 : 0,
+          label,
+          description,
           now,
           now
         )

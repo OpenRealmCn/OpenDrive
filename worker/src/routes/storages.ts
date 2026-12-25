@@ -17,6 +17,11 @@ import {
 import type { Env } from '../env';
 import { isTruthyEnv } from '../env';
 import { requireAdmin } from '../middleware/auth';
+import {
+  getUploadChoiceSettings,
+  listSelectableRoutes,
+  setUploadChoiceSettings,
+} from '../drivers/uploadChoice';
 import { audit } from '../utils/audit';
 import { jsonError, jsonOk } from '../utils/range';
 
@@ -298,6 +303,9 @@ storageAdminRoutes.put('/routes', async (c) => {
         enabled: boolean;
         match: StorageRouteMatch;
         targetInstanceIds: string[];
+        frontendSelectable?: boolean;
+        frontendLabel?: string;
+        frontendDescription?: string;
       }>;
     }>()
     .catch(() => null);
@@ -315,7 +323,131 @@ storageAdminRoutes.put('/routes', async (c) => {
     }
   }
 
+  for (const r of body.routes) {
+    if (r.frontendSelectable !== undefined && typeof r.frontendSelectable !== 'boolean') {
+      return jsonError(c, 'INVALID_ROUTE', 'frontendSelectable 必须为布尔值', 400);
+    }
+    if (r.frontendLabel !== undefined && typeof r.frontendLabel !== 'string') {
+      return jsonError(c, 'INVALID_ROUTE', 'frontendLabel 必须为字符串', 400);
+    }
+    if (r.frontendDescription !== undefined && typeof r.frontendDescription !== 'string') {
+      return jsonError(c, 'INVALID_ROUTE', 'frontendDescription 必须为字符串', 400);
+    }
+  }
+
   const saved = await replaceStorageRoutes(c.env.DB, body.routes);
   await audit(c, 'storage.routes_update', 'storage_routes', { count: saved.length });
   return jsonOk(c, { routes: saved });
+});
+
+
+/**
+ * GET /api/admin/storages/upload-choice
+ * Returns global switches for frontend upload choice plus per-instance / per-rule flags.
+ */
+storageAdminRoutes.get('/upload-choice', async (c) => {
+  const [settings, rows, routes] = await Promise.all([
+    getUploadChoiceSettings(c.env.DB),
+    listStorageInstanceRows(c.env.DB),
+    listSelectableRoutes(c.env.DB),
+  ]);
+  return jsonOk(c, {
+    settings,
+    instances: rows.map((r) => ({
+      id: r.id,
+      name: r.name,
+      type: r.type,
+      frontendSelectable: (r as typeof r & { frontend_selectable?: number | null }).frontend_selectable === 1,
+      frontendLabel: (r as typeof r & { frontend_label?: string | null }).frontend_label ?? null,
+    })),
+    routes: routes.map((r) => ({
+      id: r.id,
+      name: r.name,
+      position: r.position,
+      enabled: r.enabled,
+      frontendSelectable: Boolean(r.frontendSelectable),
+      frontendLabel: r.frontendLabel ?? null,
+      frontendDescription: r.frontendDescription ?? null,
+    })),
+  });
+});
+
+/**
+ * PUT /api/admin/storages/upload-choice
+ */
+storageAdminRoutes.put('/upload-choice', async (c) => {
+  const body = await c.req
+    .json<{
+      allowRuleSelection?: boolean;
+      allowDriverSelection?: boolean;
+      defaultChoice?: string;
+      instances?: Array<{ id: string; frontendSelectable?: boolean; frontendLabel?: string | null }>;
+      routes?: Array<{ id: string; frontendSelectable?: boolean; frontendLabel?: string | null; frontendDescription?: string | null }>;
+    }>()
+    .catch(() => null);
+  if (!body || typeof body !== 'object') {
+    return jsonError(c, 'INVALID_INPUT', '无效的请求参数', 400);
+  }
+  const current = await getUploadChoiceSettings(c.env.DB);
+  const next = { ...current };
+  if (body.allowRuleSelection !== undefined) {
+    if (typeof body.allowRuleSelection !== 'boolean') return jsonError(c, 'INVALID_INPUT', 'allowRuleSelection 必须为布尔值', 400);
+    next.allowRuleSelection = body.allowRuleSelection;
+  }
+  if (body.allowDriverSelection !== undefined) {
+    if (typeof body.allowDriverSelection !== 'boolean') return jsonError(c, 'INVALID_INPUT', 'allowDriverSelection 必须为布尔值', 400);
+    next.allowDriverSelection = body.allowDriverSelection;
+  }
+  if (body.defaultChoice !== undefined) {
+    if (typeof body.defaultChoice !== 'string' || !/^(auto|rule:[A-Za-z0-9_-]{1,80}|storage:[A-Za-z0-9_-]{1,80})$/.test(body.defaultChoice)) {
+      return jsonError(c, 'INVALID_INPUT', 'defaultChoice 只能为 auto、rule:<id> 或 storage:<id>', 400);
+    }
+    next.defaultChoice = body.defaultChoice;
+  }
+
+  const cleanLabel = (v: unknown, max: number): string | null =>
+    typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : null;
+
+  if (body.instances !== undefined) {
+    if (!Array.isArray(body.instances)) return jsonError(c, 'INVALID_INPUT', 'instances 必须为数组', 400);
+    for (const it of body.instances) {
+      if (!it || typeof it.id !== 'string') return jsonError(c, 'INVALID_INPUT', 'instances[].id 无效', 400);
+      const row = await getStorageInstanceRow(c.env.DB, it.id);
+      if (!row) return jsonError(c, 'NOT_FOUND', `存储实例不存在：${it.id}`, 404);
+      const sel = it.frontendSelectable === undefined
+        ? ((row as typeof row & { frontend_selectable?: number | null }).frontend_selectable === 1 ? 1 : 0)
+        : it.frontendSelectable ? 1 : 0;
+      const label = it.frontendLabel === undefined
+        ? ((row as typeof row & { frontend_label?: string | null }).frontend_label ?? null)
+        : cleanLabel(it.frontendLabel, 60);
+      await c.env.DB.prepare('UPDATE storage_instances SET frontend_selectable = ?, frontend_label = ?, updated_at = ? WHERE id = ?')
+        .bind(sel, label, Date.now(), it.id)
+        .run();
+    }
+  }
+
+  if (body.routes !== undefined) {
+    if (!Array.isArray(body.routes)) return jsonError(c, 'INVALID_INPUT', 'routes 必须为数组', 400);
+    for (const rt of body.routes) {
+      if (!rt || typeof rt.id !== 'string') return jsonError(c, 'INVALID_INPUT', 'routes[].id 无效', 400);
+      const existing = await c.env.DB.prepare('SELECT id, frontend_selectable, frontend_label, frontend_description FROM storage_routes WHERE id = ?')
+        .bind(rt.id)
+        .first<{ id: string; frontend_selectable: number | null; frontend_label: string | null; frontend_description: string | null }>();
+      if (!existing) return jsonError(c, 'NOT_FOUND', `路由规则不存在：${rt.id}`, 404);
+      const sel = rt.frontendSelectable === undefined ? (existing.frontend_selectable === 1 ? 1 : 0) : rt.frontendSelectable ? 1 : 0;
+      const label = rt.frontendLabel === undefined ? existing.frontend_label : cleanLabel(rt.frontendLabel, 60);
+      const desc = rt.frontendDescription === undefined ? existing.frontend_description : cleanLabel(rt.frontendDescription, 200);
+      await c.env.DB.prepare('UPDATE storage_routes SET frontend_selectable = ?, frontend_label = ?, frontend_description = ?, updated_at = ? WHERE id = ?')
+        .bind(sel, label, desc, Date.now(), rt.id)
+        .run();
+    }
+  }
+
+  await setUploadChoiceSettings(c.env.DB, next);
+  await audit(c, 'storage.upload_choice_update', 'upload_choice_settings', {
+    allowRuleSelection: next.allowRuleSelection,
+    allowDriverSelection: next.allowDriverSelection,
+    defaultChoice: next.defaultChoice,
+  });
+  return jsonOk(c, { settings: next });
 });

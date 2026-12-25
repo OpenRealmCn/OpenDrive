@@ -534,6 +534,10 @@ export interface StorageInstancePublic {
   healthMessage: string | null;
   healthCheckedAt: number | null;
   isBuiltin: boolean;
+  /** 前端可选：允许上传者在前端选择该存储实例 */
+  frontendSelectable?: boolean;
+  /** 展示给上传者的名称 */
+  frontendLabel?: string | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -554,6 +558,12 @@ export interface StorageRouteRule {
   name?: string;
   match: StorageRouteMatch;
   targetInstanceIds: string[];
+  /** 前端可选：允许上传者在前端选择该路由规则 */
+  frontendSelectable?: boolean;
+  /** 展示给上传者的名称 */
+  frontendLabel?: string;
+  /** 展示给上传者的说明 */
+  frontendDescription?: string;
   createdAt: number;
   updatedAt: number;
 }

@@ -420,6 +420,13 @@ describe('Selfhost E2E: Pluggable Storage Drivers, Download Plan & Filename Uniq
       });
       expect(health.body.data.health.ok).toBe(true);
 
+      // Admin enables frontend driver selection and marks this instance selectable
+      const enableRes = await apiJson('/api/admin/storages/upload-choice', {
+        method: 'PUT',
+        body: JSON.stringify({ allowDriverSelection: true, instances: [{ id: spec.id, frontendSelectable: true }] }),
+      });
+      expect(enableRes.status).toBe(200);
+
       // Upload a file specifically to this driver instance
       const payload = Buffer.from(`Payload for ${spec.id}: ${'X'.repeat(4096)}`);
       const fileSha = sha256(payload);
@@ -634,7 +641,7 @@ describe('Selfhost E2E: Pluggable Storage Drivers, Download Plan & Filename Uniq
     const init = await apiJson<{ sessionId: string; directUploadUrl?: string }>('/api/uploads/init', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: 'sec-chunk-test.bin', size: content.length, mime: 'application/octet-stream', sha256: hash, driver: 'r2' }),
+      body: JSON.stringify({ name: 'sec-chunk-test.bin', size: content.length, mime: 'application/octet-stream', sha256: hash,  }),
     });
     expect([200, 201]).toContain(init.status);
     const sid = init.body.data.sessionId;

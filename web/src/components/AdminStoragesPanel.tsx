@@ -38,6 +38,7 @@ import Typography from '@mui/material/Typography';
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { formatBytes } from '../download/downloader';
+import { AdminUploadChoiceCard } from './AdminUploadChoiceCard';
 
 interface Props {
   onToast: (msg: string) => void;
@@ -535,6 +536,10 @@ export function AdminStoragesPanel({ onToast }: Props) {
           );
         })}
       </Stack>
+
+      <Divider />
+
+      <AdminUploadChoiceCard onToast={onToast} refreshKey={routes.length + instances.length} />
 
       <Divider />
 

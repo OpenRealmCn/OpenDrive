@@ -459,6 +459,26 @@ export const api = {
         method: 'POST',
       }),
   },
+  uploadOptions: () =>
+    apiFetch<import('../components/UploadChoiceSelect').PublicUploadOptions>('/api/config/upload-options'),
+  storagesUploadChoice: {
+    get: () => apiFetch<{
+      settings: { allowRuleSelection: boolean; allowDriverSelection: boolean; defaultChoice: string };
+      instances: Array<{ id: string; name: string; type: string; frontendSelectable: boolean; frontendLabel: string | null }>;
+      routes: Array<{ id: string; name?: string; position: number; enabled: boolean; frontendSelectable: boolean; frontendLabel: string | null; frontendDescription: string | null }>;
+    }>('/api/admin/storages/upload-choice'),
+    save: (payload: {
+      allowRuleSelection?: boolean;
+      allowDriverSelection?: boolean;
+      defaultChoice?: string;
+      instances?: Array<{ id: string; frontendSelectable?: boolean; frontendLabel?: string | null }>;
+      routes?: Array<{ id: string; frontendSelectable?: boolean; frontendLabel?: string | null; frontendDescription?: string | null }>;
+    }) =>
+      apiFetch<{ settings: { allowRuleSelection: boolean; allowDriverSelection: boolean; defaultChoice: string } }>('/api/admin/storages/upload-choice', {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }),
+  },
   offline: {
     list: () => apiFetch<{ jobs: OfflineJobItem[]; config: OfflineConfig }>('/api/offline'),
     create: (payload: {
@@ -466,6 +486,7 @@ export const api = {
       fileName?: string;
       folderId?: string | null;
       driver?: UploadDriverChoice;
+      uploadChoice?: string;
     }) =>
       apiFetch<{ jobs: OfflineJobItem[] }>('/api/offline', {
         method: 'POST',

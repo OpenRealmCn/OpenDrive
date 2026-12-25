@@ -204,7 +204,7 @@ export function matchesStorageRoute(rule: StorageRouteRule, ctx: RouteMatchConte
   return true;
 }
 
-async function checkInstanceWritable(
+export async function checkInstanceWritable(
   env: Env,
   row: StorageInstanceRow,
   totalSize: number,
@@ -301,9 +301,42 @@ async function checkInstanceWritable(
   return { ok: true };
 }
 
+export interface RoutingContext {
+  usageMap: Map<string, { usedBytes: number; fileCount: number }>;
+  r2Ctx: {
+    usedBytes: number;
+    classAMonth: number;
+    softLimit: number;
+    hardLimit: number;
+    classALimit: number;
+  };
+}
+
+/** Loads usage + R2 quota context shared by routing and the public upload-options endpoint. */
+export async function loadRoutingContext(env: Env): Promise<RoutingContext> {
+  const [usageMap, r2Used, limits, monthly] = await Promise.all([
+    getStorageUsageMap(env.DB),
+    getR2UsedBytes(env.DB),
+    getEffectiveR2Limits(env),
+    getMonthlyQuota(env.DB),
+  ]);
+  return {
+    usageMap,
+    r2Ctx: {
+      usedBytes: r2Used,
+      classAMonth: monthly.r2ClassA,
+      softLimit: limits.softLimitBytes,
+      hardLimit: limits.hardLimitBytes,
+      classALimit: parseIntEnv(env.R2_CLASS_A_LIMIT, 800_000),
+    },
+  };
+}
+
 export interface SelectUploadOptions {
   requested?: UploadDriverChoice | DriverId | 'auto';
   storageId?: string | null;
+  /** Explicit routing rule chosen by the uploader (already authorized by enforceUploadChoice). */
+  routeId?: string | null;
   totalSize: number;
   mime?: string;
   fileName?: string;
@@ -365,6 +398,29 @@ export async function selectUploadDriverV2(
       );
     }
     return instantiateDriverFromRow(env, row, opts.customFetch);
+  }
+
+  // 1b. Explicit routing rule chosen by the uploader: try its targets in order.
+  if (opts.routeId) {
+    const rule = routes.find((r) => r.id === opts.routeId);
+    if (!rule || !rule.enabled) {
+      throw new StorageQuotaError(503, 'ROUTE_NOT_FOUND', '所选路由规则不存在或已停用');
+    }
+    let lastRuleFail: { reason?: string; code?: string; status?: 503 | 507 } = {};
+    for (const targetId of rule.targetInstanceIds) {
+      const targetRow = rowMap.get(targetId);
+      if (!targetRow) continue;
+      const chk = await checkInstanceWritable(env, targetRow, opts.totalSize, usageMap, r2Ctx, true);
+      if (chk.ok) {
+        return instantiateDriverFromRow(env, targetRow, opts.customFetch);
+      }
+      lastRuleFail = chk;
+    }
+    throw new StorageQuotaError(
+      lastRuleFail.status || 507,
+      lastRuleFail.code || 'ROUTE_TARGETS_UNAVAILABLE',
+      lastRuleFail.reason || '所选路由规则的目标存储当前均不可写入'
+    );
   }
 
   // 2. Explicit driver type

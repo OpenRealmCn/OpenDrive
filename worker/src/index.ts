@@ -1,3 +1,5 @@
+import { buildPublicUploadOptions } from './drivers/uploadChoice';
+import { requireAdmin } from './middleware/auth';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { cleanupExpiredUploads } from './cron/cleanup';
@@ -98,6 +100,10 @@ app.get('/api/config/endpoints', async (c) => {
 });
 
 // Public non-sensitive site appearance & UX defaults
+app.get('/api/config/upload-options', requireAdmin, async (c) => {
+  return jsonOk(c, await buildPublicUploadOptions(c.env));
+});
+
 app.get('/api/config/site', async (c) => {
   const [siteConfig, uploadConfig] = await Promise.all([
     getSiteConfig(c.env.DB),

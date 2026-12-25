@@ -50,6 +50,7 @@ import { AppShell, type NavSection } from '../components/AppShell';
 import { FileList, type SortField, type SortOrder } from '../components/FileList';
 import { FilePreviewModal } from '../components/FilePreviewModal';
 import { OfflineDownloadDialog } from '../components/OfflineDownloadDialog';
+import { UploadChoiceSelect, useUploadChoiceOptions } from '../components/UploadChoiceSelect';
 import { ShareModal, type ShareModalTarget } from '../components/ShareModal';
 import { UploadQueue } from '../components/UploadQueue';
 import { downloadSegmentedWithFailover } from '../download/downloader';
@@ -82,10 +83,8 @@ export function Drive({ onNavigate, onLoggedOut }: Props) {
   const [sortField, setSortField] = useState<SortField>('name');
   const [sortOrder, setSortOrder] = useState<SortOrder>('asc');
 
-  const [driverChoice, setDriverChoice] = useState<UploadDriverChoice>(
-    siteConfig.defaultUploadDriver
-  );
-  const [driverTouched, setDriverTouched] = useState(false);
+  const uploadChoice = useUploadChoiceOptions();
+  const driverChoice: UploadDriverChoice = uploadChoice.choice;
 
   const [endpoints, setEndpoints] = useState<ProbedEndpoint[]>([]);
   const [selectedEndpointId, setSelectedEndpointId] = useState('');
@@ -135,10 +134,6 @@ export function Drive({ onNavigate, onLoggedOut }: Props) {
   useEffect(() => {
     if (!viewModeTouched) setViewMode(siteConfig.defaultViewMode);
   }, [siteConfig.defaultViewMode, viewModeTouched]);
-
-  useEffect(() => {
-    if (!driverTouched) setDriverChoice(siteConfig.defaultUploadDriver);
-  }, [siteConfig.defaultUploadDriver, driverTouched]);
 
   const loadFolder = useCallback(async (targetId: string | null, q = '') => {
     setLoading(true);
@@ -716,19 +711,11 @@ export function Drive({ onNavigate, onLoggedOut }: Props) {
                 }}
               />
 
-              <Select
-                size="small"
-                value={driverChoice}
-                onChange={(e) => {
-                  setDriverTouched(true);
-                  setDriverChoice(e.target.value as UploadDriverChoice);
-                }}
-                sx={{ height: 36, fontSize: '0.82rem', minWidth: 145 }}
-              >
-                <MenuItem value="auto">自动分流 (R2 优先)</MenuItem>
-                <MenuItem value="r2">Cloudflare R2</MenuItem>
-                <MenuItem value="telegram">Telegram</MenuItem>
-              </Select>
+              <UploadChoiceSelect
+                data={uploadChoice.data}
+                choice={uploadChoice.choice}
+                onChange={uploadChoice.setChoice}
+              />
 
               <Button
                 variant="contained"
