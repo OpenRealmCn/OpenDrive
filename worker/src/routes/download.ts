@@ -8,6 +8,8 @@ import { Hono } from 'hono';
 import { verifyDownloadParams, type DownloadDisposition } from '../crypto/hmac';
 import { getDriverForFile, getDriverForInstanceId } from '../drivers/router';
 import { DriverError } from '../drivers/errors';
+import { resumeExactStream, withExactContentLength } from '../utils/exactStream';
+import { pipeToFixedLength } from '../utils/nativeStream';
 import { resolveContentOwnerId } from '../utils/dedup';
 import { verifyChunkTicket } from '../utils/downloadPlan';
 import type { Env } from '../env';
@@ -310,6 +312,7 @@ downloadRoutes.on(['GET', 'HEAD'], '/chunk/:ticket/:index', downloadRateLimit, a
   // Per-IP download concurrency limit
   const clientIp = getClientIp(c);
   if (!downloadConcurrency.acquire(clientIp)) {
+    c.header('Retry-After', '5');
     return chunkJsonError(c.env, reqOrigin, 'TOO_MANY_CONCURRENT_DOWNLOADS', '当前并发下载数已达上限，请稍后重试', 429);
   }
 
@@ -414,7 +417,7 @@ downloadRoutes.on(['GET', 'HEAD'], '/chunk/:ticket/:index', downloadRateLimit, a
       maxChunks: 1,
     });
 
-    const outLen = actualRange.end - actualRange.start + 1;
+    const outLen = reqEnd - reqStart + 1;
     const headers = new Headers({
       'Content-Type': 'application/octet-stream',
       'Content-Length': String(outLen),
@@ -436,7 +439,35 @@ downloadRoutes.on(['GET', 'HEAD'], '/chunk/:ticket/:index', downloadRateLimit, a
       r2ClassB: driver.type === 'r2' ? 1 : 0,
     }).catch(() => {});
 
-    const trackedStream = wrapStreamWithRelease(stream, releaseSlot);
+    const chunkExpected = reqEnd - reqStart + 1;
+    const nativeChunk = pipeToFixedLength(stream, chunkExpected, releaseSlot, (promise) => {
+      try { c.executionCtx.waitUntil(promise); } catch { /* selfhost */ }
+    });
+    if (nativeChunk) {
+      return new Response(nativeChunk, {
+        status: isSubRange ? 206 : 200,
+        headers,
+      });
+    }
+    const resumedChunk = resumeExactStream({
+      expectedBytes: chunkExpected,
+      initial: stream,
+      reopen: async (emitted) => {
+        const next = await driver.openDownloadStream({
+          file: {
+            id: ownerId,
+            size: file.size,
+            mime: file.mime,
+            storageKey: file.storage_key || `files/${ownerId}`,
+          },
+          chunks,
+          range: { start: reqStart + emitted, end: reqEnd },
+          maxChunks: 1,
+        });
+        return next.stream;
+      },
+    });
+    const trackedStream = withExactContentLength(wrapStreamWithRelease(resumedChunk, releaseSlot), chunkExpected);
     return new Response(trackedStream, {
       status: isSubRange ? 206 : 200,
       headers,
@@ -617,6 +648,7 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', downloadRateLimit, async (c) => {
   // Enforce per-IP concurrent download limit <= 4
   const ip = getClientIp(c);
   if (!downloadConcurrency.acquire(ip)) {
+    c.header('Retry-After', '5');
     return jsonError(c, 'TOO_MANY_CONCURRENT_DOWNLOADS', '单 IP 并发下载数已达上限（最多 4 个）', 429);
   }
 
@@ -659,9 +691,11 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', downloadRateLimit, async (c) => {
       range: requestedRange,
     });
 
-    const contentLength = actualRange.end - actualRange.start + 1;
-    const isWindowed =
-      actualRange.start !== 0 || actualRange.end !== file.size - 1 || rangeRes.kind === 'valid';
+    // Promise the full requested range. Drivers may window a long multi-chunk
+    // range to stay inside the subrequest budget; resumeExactStream continues
+    // from the next byte instead of returning a short success.
+    const contentLength = requestedRange.end - requestedRange.start + 1;
+    const isWindowed = rangeRes.kind === 'valid';
 
     baseHeaders.set('Content-Length', String(contentLength));
     if (etag) {
@@ -670,7 +704,7 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', downloadRateLimit, async (c) => {
     if (isWindowed) {
       baseHeaders.set(
         'Content-Range',
-        `bytes ${actualRange.start}-${actualRange.end}/${file.size}`
+        `bytes ${requestedRange.start}-${requestedRange.end}/${file.size}`
       );
       if (driver.capabilities.chunked && file.size > TG_SINGLE_REQ_MAX_BYTES) {
         baseHeaders.set('X-OpenDrive-Windowed', '1');
@@ -692,9 +726,38 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', downloadRateLimit, async (c) => {
       await quotaTask;
     }
 
-    const safeStream = wrapStreamWithRelease(stream, () => {
+    const nativeBody = pipeToFixedLength(stream, contentLength, () => {
       downloadConcurrency.release(ip);
+    }, (promise) => {
+      try { c.executionCtx.waitUntil(promise); } catch { /* selfhost */ }
     });
+    if (nativeBody) {
+      return new Response(nativeBody, {
+        status: isWindowed ? 206 : 200,
+        headers: baseHeaders,
+      });
+    }
+
+    const resumed = resumeExactStream({
+      expectedBytes: contentLength,
+      initial: stream,
+      reopen: async (emitted) => {
+        const next = await driver.openDownloadStream({
+          file: {
+            id: file.id,
+            size: file.size,
+            mime: file.mime,
+            storageKey: file.storage_key || `files/${file.id}`,
+          },
+          chunks,
+          range: { start: requestedRange.start + emitted, end: requestedRange.end },
+        });
+        return next.stream;
+      },
+    });
+    const safeStream = withExactContentLength(wrapStreamWithRelease(resumed, () => {
+      downloadConcurrency.release(ip);
+    }), contentLength);
 
     return new Response(safeStream, {
       status: isWindowed ? 206 : 200,

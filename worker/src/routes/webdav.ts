@@ -12,6 +12,8 @@ import {
   recordQuotaDelta,
 } from '../utils/quota';
 import { parseRangeHeader, redactSensitiveError, sanitizeFilename } from '../utils/range';
+import { resumeExactStream, withExactContentLength } from '../utils/exactStream';
+import { pipeToFixedLength } from '../utils/nativeStream';
 import { authenticateWebDav } from '../utils/webdavAuth';
 import {
   buildLockXml,
@@ -613,7 +615,7 @@ async function handleGetOrHead(
     maxChunks: Number.MAX_SAFE_INTEGER,
   });
 
-  const actualLen = actualRange.end - actualRange.start + 1;
+  const actualLen = requestedRange.end - requestedRange.start + 1;
   headers.set('Content-Length', String(actualLen));
   const isPartial =
     rangeRes.kind === 'valid' || actualRange.start !== 0 || actualRange.end !== file.size - 1;
@@ -626,7 +628,35 @@ async function handleGetOrHead(
     r2ClassB: file.driver === 'r2' ? 1 : 0,
   }).catch(() => {});
 
-  return new Response(stream, {
+  const nativeBody = pipeToFixedLength(stream, actualLen, undefined, (promise) => {
+    try { c.executionCtx.waitUntil(promise); } catch { /* selfhost */ }
+  });
+  if (nativeBody) {
+    return new Response(nativeBody, {
+      status: isPartial ? 206 : 200,
+      headers,
+    });
+  }
+
+  const resumed = resumeExactStream({
+    expectedBytes: actualLen,
+    initial: stream,
+    reopen: async (emitted) => {
+      const next = await driver.openDownloadStream({
+        file: {
+          id: file.id,
+          size: file.size,
+          mime: file.mime,
+          storageKey: file.storage_key || `files/${file.id}`,
+        },
+        chunks,
+        range: { start: requestedRange.start + emitted, end: requestedRange.end },
+        maxChunks: Number.MAX_SAFE_INTEGER,
+      });
+      return next.stream;
+    },
+  });
+  return new Response(withExactContentLength(resumed, actualLen), {
     status: isPartial ? 206 : 200,
     headers,
   });

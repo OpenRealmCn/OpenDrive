@@ -1,4 +1,5 @@
-import { normalizeUpstreamRangeStream, openChunkedDownloadStream } from './chunkStream';
+import { normalizeUpstreamRangeStream, openChunkedDownloadStream, sliceReadableStream } from './chunkStream';
+import { exactUpstreamBody, hasFixedLengthStream } from '../utils/nativeStream';
 import {
   classifyDriverError,
   DriverAuthError,
@@ -303,6 +304,9 @@ export class ModelScopeDriver implements StorageDriverV2 {
           await this.handleErrorResponse(dataRes, `下载分片 ${slice.chunk.remoteId}`);
         }
         // normalizeUpstreamRangeStream handles ModelScope's non-standard HTTP 200 with exact Content-Length!
+        if (hasFixedLengthStream()) {
+          return exactUpstreamBody(dataRes, slice.localStart, slice.localEnd, slice.chunk.size, sliceReadableStream);
+        }
         return normalizeUpstreamRangeStream(dataRes, slice.localStart, slice.localEnd, slice.chunk.size);
       },
     });

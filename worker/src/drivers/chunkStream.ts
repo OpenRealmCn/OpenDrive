@@ -1,3 +1,4 @@
+import { concatNativeBodies, exactUpstreamBody, hasFixedLengthStream } from '../utils/nativeStream';
 import type { ByteRange } from '../utils/range';
 
 export interface ChunkDescriptor {
@@ -121,6 +122,16 @@ export function sliceReadableStream(
       while (emitted < takeBytes) {
         const { done, value } = await reader.read();
         if (done) {
+          // Upstream ended before the requested slice was fully delivered.
+          // Closing here would look like success and, for non-final slices,
+          // would splice the next chunk onto a gap. Error instead so the
+          // download route can resume from the bytes already emitted.
+          if (emitted < takeBytes) {
+            controller.error(
+              new Error('upstream chunk ended early: sent ' + emitted + ' of ' + takeBytes + ' bytes')
+            );
+            return;
+          }
           controller.close();
           return;
         }
@@ -168,6 +179,15 @@ export function openChunkedDownloadStream(input: {
   fetchSlice: (slice: ChunkSlicePlan) => Promise<ReadableStream<Uint8Array>>;
 }): { stream: ReadableStream<Uint8Array>; actualRange: ByteRange } {
   const { slices, actualRange } = planChunkSlices(input.chunks, input.range, input.maxChunks);
+  if (hasFixedLengthStream()) {
+    const expectedBytes = actualRange.end - actualRange.start + 1;
+    const stream = concatNativeBodies({
+      expectedBytes,
+      count: slices.length,
+      openBody: (index) => input.fetchSlice(slices[index]!),
+    });
+    return { stream, actualRange };
+  }
   let sliceIdx = 0;
   let currentReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
 

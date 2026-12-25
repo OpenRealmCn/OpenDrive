@@ -50,24 +50,36 @@ export class TokenBucketLimiter {
 }
 
 export class ConcurrencyLimiter {
-  private readonly active = new Map<string, number>();
+  private readonly active = new Map<string, number[]>();
 
-  constructor(private readonly maxConcurrent: number) {}
+  constructor(
+    private readonly maxConcurrent: number,
+    private readonly staleMs = 45_000
+  ) {}
+
+  private prune(key: string, now: number): number[] {
+    const kept = (this.active.get(key) ?? []).filter((t) => now - t < this.staleMs);
+    if (kept.length === 0) this.active.delete(key);
+    else this.active.set(key, kept);
+    return kept;
+  }
 
   acquire(key: string): boolean {
-    const cur = this.active.get(key) ?? 0;
-    if (cur >= this.maxConcurrent) return false;
-    this.active.set(key, cur + 1);
+    const now = Date.now();
+    const cur = this.prune(key, now);
+    if (cur.length >= this.maxConcurrent) return false;
+    cur.push(now);
+    this.active.set(key, cur);
     return true;
   }
 
   release(key: string): void {
-    const cur = this.active.get(key) ?? 0;
-    if (cur <= 1) {
+    const cur = this.active.get(key);
+    if (!cur || cur.length <= 1) {
       this.active.delete(key);
-    } else {
-      this.active.set(key, cur - 1);
+      return;
     }
+    cur.shift();
   }
 }
 

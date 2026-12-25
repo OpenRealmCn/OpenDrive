@@ -1,4 +1,5 @@
-import { normalizeUpstreamRangeStream, openChunkedDownloadStream } from './chunkStream';
+import { normalizeUpstreamRangeStream, openChunkedDownloadStream, sliceReadableStream } from './chunkStream';
+import { exactUpstreamBody, hasFixedLengthStream } from '../utils/nativeStream';
 import {
   classifyDriverError,
   DriverAuthError,
@@ -355,6 +356,9 @@ export class FeishuDriveDriver implements StorageDriverV2 {
         if (!dataRes.ok && dataRes.status !== 206) {
           const data = (await dataRes.json().catch(() => ({}))) as { code?: number; msg?: string };
           this.handleFeishuCode(data.code, data.msg, dataRes, `下载分片 ${slice.chunk.remoteId}`);
+        }
+        if (hasFixedLengthStream()) {
+          return exactUpstreamBody(dataRes, slice.localStart, slice.localEnd, slice.chunk.size, sliceReadableStream);
         }
         return normalizeUpstreamRangeStream(dataRes, slice.localStart, slice.localEnd, slice.chunk.size);
       },

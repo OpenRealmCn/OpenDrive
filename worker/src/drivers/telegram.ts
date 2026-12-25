@@ -1,4 +1,6 @@
 import { TG_CHUNK_SIZE, TG_MAX_CHUNKS_PER_REQ } from '@shared/types';
+import { concatNativeBodies, exactUpstreamBody, hasFixedLengthStream } from '../utils/nativeStream';
+import { sliceReadableStream } from './chunkStream';
 import type { Env } from '../env';
 import type { ByteRange, DriverCapabilities, StorageDriver } from './types';
 
@@ -427,7 +429,13 @@ export class TelegramDriver implements StorageDriver {
 
     if (resp.status !== 200 && resp.status !== 206) {
       await resp.body?.cancel().catch(() => {});
-      throw new Error(`Telegram file download failed (${resp.status}) for chunk ${slice.chunkIndex}`);
+      const retryAfter = resp.headers.get("retry-after");
+      const err = new Error("Telegram file download failed (" + String(resp.status) + ") for chunk " + String(slice.chunkIndex)) as Error & { retryAfterSec?: number };
+      if (resp.status === 429) {
+        const sec = retryAfter ? Number(retryAfter) : 2;
+        err.retryAfterSec = Number.isFinite(sec) && sec > 0 ? sec : 2;
+      }
+      throw err;
     }
     return resp;
   }
@@ -447,6 +455,27 @@ export class TelegramDriver implements StorageDriver {
       input.range,
       input.maxChunks ?? TG_MAX_CHUNKS_PER_REQ
     );
+
+    if (hasFixedLengthStream()) {
+      const expectedBytes = actualRange.end - actualRange.start + 1;
+      const stream = concatNativeBodies({
+        expectedBytes,
+        count: slices.length,
+        openBody: async (index) => {
+          const slice = slices[index]!;
+          const sliceBot = resolveBotForMeta(pool, slice.remoteMeta);
+          const resp = await this.fetchSliceResponse(sliceBot.token, slice);
+          return exactUpstreamBody(
+            resp,
+            slice.localStart,
+            slice.localEnd,
+            slice.chunkSize,
+            sliceReadableStream
+          );
+        },
+      });
+      return { stream, actualRange };
+    }
 
     let sliceCursor = 0;
     let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
@@ -498,6 +527,11 @@ export class TelegramDriver implements StorageDriver {
             const { done, value } = await activeReader!.read();
             if (done) {
               await closeActiveReader();
+              if (activeEmitRemaining > 0 || activeSkipRemaining > 0) {
+                throw new Error(
+                  'Telegram chunk ended early: ' + activeEmitRemaining + ' bytes still expected'
+                );
+              }
               continue;
             }
             if (!value || value.byteLength === 0) continue;
