@@ -1,6 +1,6 @@
 import { audit } from '../utils/audit';
 import { deleteFileWithRefCount } from '../utils/dedup';
-import { TG_CHUNK_SIZE, type DriverId } from '@shared/types';
+import { automaticUploadChunkSize, type DriverId } from '@shared/types';
 import { Hono, type Context } from 'hono';
 import { getDriverForFile, selectUploadDriverV2, StorageQuotaError } from '../drivers/router';
 import { isTruthyEnv, type Env } from '../env';
@@ -9,6 +9,7 @@ import {
   getEffectiveR2Limits,
   getR2UsedBytes,
   getSetting,
+  getUploadConfig,
   recordQuotaDelta,
 } from '../utils/quota';
 import { parseRangeHeader, redactSensitiveError, sanitizeFilename } from '../utils/range';
@@ -799,8 +800,15 @@ async function handlePut(c: Context<{ Bindings: Env }>, segments: string[]): Pro
       }
     }
   } else {
-    // Telegram driver: split body into 19 MiB chunks server-side
-    chunkSize = TG_CHUNK_SIZE;
+    // Proxy drivers: split body using the configured (hard-limit-clamped) chunk size
+    const uploadChunkConfig = await getUploadConfig(c.env.DB);
+    chunkSize = automaticUploadChunkSize(
+      driver.type,
+      driver.capabilities,
+      driver.type === 'telegram'
+        ? uploadChunkConfig.telegramConcurrency
+        : uploadChunkConfig.proxyConcurrency
+    );
     const uploadedChunks: Array<{
       chunkIndex: number;
       size: number;
@@ -810,7 +818,7 @@ async function handlePut(c: Context<{ Bindings: Env }>, segments: string[]): Pro
     }> = [];
     let idx = 0;
     try {
-      for await (const chunk of iterateFixedChunks(c.req.raw.body, TG_CHUNK_SIZE)) {
+      for await (const chunk of iterateFixedChunks(c.req.raw.body, chunkSize)) {
         const chunkHash = await sha256Hex(chunk);
         const ab = chunk.buffer.slice(chunk.byteOffset, chunk.byteOffset + chunk.byteLength) as ArrayBuffer;
         if (!driver.uploadChunk) throw new Error('Driver does not support chunk upload');

@@ -251,8 +251,13 @@ export function AdminQuota({ initialTab = 'overview', onNavigate, onLoggedOut }:
     setSaving(true);
     setError('');
     try {
-      const softBytes = Math.round(softGiB * GIB);
-      const hardBytes = Math.round(hardGiB * GIB);
+      const maxSoftBytes = status?.r2RoutingLimits?.maxSoftLimitBytes;
+      const maxHardBytes = status?.r2RoutingLimits?.maxHardLimitBytes;
+      let softBytes = Math.round(softGiB * GIB);
+      let hardBytes = Math.round(hardGiB * GIB);
+      if (typeof maxSoftBytes === 'number') softBytes = Math.min(softBytes, maxSoftBytes);
+      if (typeof maxHardBytes === 'number') hardBytes = Math.min(hardBytes, maxHardBytes);
+      if (softBytes > hardBytes) softBytes = hardBytes;
       const updated = await api.admin.updateSettings({
         r2DownloadMode: r2Mode,
         readOnlyCircuitBreaker: readOnly,
@@ -978,7 +983,7 @@ export function AdminQuota({ initialTab = 'overview', onNavigate, onLoggedOut }:
                               }))
                             }
                             slotProps={{ htmlInput: { min: 1, max: 8, step: 1 } }}
-                            helperText="自托管本地磁盘分片并发（1–8，默认 4）"
+                            helperText="GitHub / Hugging Face 等代理分片并发上限（1–8，默认 4）。实际并发还会按分片大小自动下调，避免同一 Worker 节点内存超限"
                           />
                           <TextField
                             label="同时上传文件数"

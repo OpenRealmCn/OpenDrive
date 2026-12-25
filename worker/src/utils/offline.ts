@@ -1,4 +1,5 @@
 import {
+  automaticUploadChunkSize,
   TG_CHUNK_SIZE,
   type DriverId,
   type OfflineConfig,
@@ -9,7 +10,7 @@ import {
 import { getDriverForFile, selectUploadDriverV2, StorageQuotaError } from '../drivers/router';
 import { resolveUniqueFileName } from './filename';
 import { isTruthyEnv, type Env } from '../env';
-import { getSetting, recordQuotaDelta, setSetting } from './quota';
+import { getSetting, getUploadConfig, recordQuotaDelta, setSetting } from './quota';
 import { redactSensitiveError, sanitizeFilename } from './range';
 import { validateOfflineUrl } from './ssrf';
 
@@ -471,7 +472,16 @@ export async function stepOfflineJob(
       const isR2Like = driver.type === 'r2' || driver.type === 'local';
       let storageKey = `files/${fileId}`;
       let remoteUploadId: string | null = null;
-      const chunkSize = isR2Like ? R2_OFFLINE_CHUNK_SIZE : (driver.capabilities.defaultChunkSize || TG_CHUNK_SIZE);
+      const uploadChunkConfig = await getUploadConfig(env.DB);
+      const chunkSize = isR2Like
+        ? R2_OFFLINE_CHUNK_SIZE
+        : automaticUploadChunkSize(
+            driver.type,
+            driver.capabilities,
+            driver.type === 'telegram'
+              ? uploadChunkConfig.telegramConcurrency
+              : uploadChunkConfig.proxyConcurrency
+          );
       const expectedChunks =
         probe.totalBytes !== null && probe.totalBytes > 0
           ? Math.max(1, Math.ceil(probe.totalBytes / chunkSize))
@@ -584,12 +594,13 @@ export async function stepOfflineJob(
         ]);
         await recordQuotaDelta(env.DB, { workerRequests: 1, r2ClassA: 1 }).catch(() => {});
       } else {
-        // Telegram: split buffer into 19 MiB chunks
-        const chunkCount = totalSize === 0 ? 0 : Math.ceil(totalSize / TG_CHUNK_SIZE);
+        // Proxy drivers: split buffer using the job's recorded chunk size
+        const proxyChunkSize = job.chunk_size > 0 ? job.chunk_size : TG_CHUNK_SIZE;
+        const chunkCount = totalSize === 0 ? 0 : Math.ceil(totalSize / proxyChunkSize);
         const stmts: D1PreparedStatement[] = [];
         for (let idx = 0; idx < chunkCount; idx++) {
-          const start = idx * TG_CHUNK_SIZE;
-          const end = Math.min(totalSize, start + TG_CHUNK_SIZE);
+          const start = idx * proxyChunkSize;
+          const end = Math.min(totalSize, start + proxyChunkSize);
           const slice = bytes.subarray(start, end);
           const chSha = await sha256Hex(slice);
           const ab = slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength) as ArrayBuffer;
@@ -619,7 +630,7 @@ export async function stepOfflineJob(
         stmts.push(
           env.DB.prepare(
             `UPDATE files SET size = ?, sha256 = ?, chunk_size = ?, chunk_count = ?, status = 'ready', updated_at = ? WHERE id = ?`
-          ).bind(totalSize, fileSha256, TG_CHUNK_SIZE, chunkCount, ts, job.file_id),
+          ).bind(totalSize, fileSha256, proxyChunkSize, chunkCount, ts, job.file_id),
           env.DB.prepare(
             `UPDATE offline_jobs
              SET status = 'done', total_bytes = ?, downloaded_bytes = ?, next_chunk_index = ?, lease_until = 0, completed_at = ?, updated_at = ?
