@@ -186,7 +186,9 @@ export async function buildDownloadPlan(
     }));
 
     const signedDirect =
-      driver.capabilities.browserDirectChunkRead && driver.signChunkReadUrls
+      !options.shareToken &&
+      driver.capabilities.browserDirectChunkRead &&
+      driver.signChunkReadUrls
         ? await driver
             .signChunkReadUrls({
               file: {
@@ -225,7 +227,10 @@ export async function buildDownloadPlan(
     }
   } else {
     // Monolithic backend (R2 / local disk): split into 16 MiB Range segments for concurrent fetching
+    // Share visitors never get R2 presigned segment URLs: they bypass the Worker, so the
+    // share cannot be re-validated (revoked / disabled / expired / max_downloads).
     const canDirectR2 =
+      !options.shareToken &&
       driver.type === 'r2' &&
       !isTruthyEnv(env.LOCAL_STORAGE) &&
       env.R2_DOWNLOAD_MODE !== 'proxy' &&

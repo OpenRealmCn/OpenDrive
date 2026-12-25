@@ -204,11 +204,14 @@ export async function issueDownloadUrlForFile(
     (opts.endpointId ? available.find((e) => e.id === opts.endpointId) : undefined) ??
     available[0];
 
-  // Share visitors must never receive a reusable CDN-authenticated URL: the CDN edge
-  // serves repeat downloads (and cached hits) without re-checking the share, which would
-  // bypass max_downloads and revocation. Share attachment downloads therefore fall back
-  // to the Worker-proxied /d/ path, which re-validates the share on every request.
-  const isShareVisitor = Boolean(opts.shareToken) && !opts.inline;
+  // Share visitors must never receive a reusable URL that bypasses the Worker: CDN edges
+  // serve repeat downloads (and cached hits) without re-checking the share, and R2
+  // presigned URLs stay valid until they expire even after the share is revoked, paused
+  // or expired. This applies to inline previews too: a preview URL downloads the whole
+  // file and previews are not counted against max_downloads. Every share visitor request
+  // (attachment or inline) therefore falls back to the Worker-proxied /d/ path, which
+  // re-validates the share on every request.
+  const isShareVisitor = Boolean(opts.shareToken);
 
   // If a CDN adapter node (ESA / EdgeOne / cdn-custom) is selected for attachment downloads,
   // issue a cacheable CDN-authenticated URL directly.
