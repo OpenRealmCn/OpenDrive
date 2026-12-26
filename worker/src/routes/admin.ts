@@ -34,6 +34,8 @@ import {
   sanitizeSiteConfig,
   sanitizeUploadConfig,
   setSetting,
+  SHARE_DOWNLOAD_CONCURRENCY_SETTING_KEY,
+  clearShareDownloadMaxConcurrentCache,
 } from '../utils/quota';
 import { jsonError, jsonOk } from '../utils/range';
 
@@ -288,6 +290,15 @@ adminRoutes.put('/settings', async (c) => {
     const current = await getUploadConfig(c.env.DB);
     const merged = sanitizeUploadConfig(body.uploadConfig, current);
     await setSetting(c.env.DB, 'upload_config', merged);
+  }
+
+  if (body.shareDownloadMaxConcurrent !== undefined) {
+    const next = body.shareDownloadMaxConcurrent;
+    if (typeof next !== 'number' || !Number.isInteger(next) || next < 1 || next > 128) {
+      return jsonError(c, 'INVALID_INPUT', '分享下载并发上限须为 1–128 的整数', 400);
+    }
+    await setSetting(c.env.DB, SHARE_DOWNLOAD_CONCURRENCY_SETTING_KEY, next);
+    clearShareDownloadMaxConcurrentCache();
   }
 
   if (pendingR2Soft !== undefined) {

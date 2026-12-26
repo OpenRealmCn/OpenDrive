@@ -186,6 +186,10 @@ export function AdminSecurityPanel({ onNotify }: Props) {
     <Stack spacing={3}>
       {error && <Alert severity="error">{error}</Alert>}
 
+      <Alert severity="info" variant="outlined">
+        下载限流按服务端签名区分：站长本人下载单 IP 最多 128 路并发、每分钟 4800 次请求；分享访客默认单 IP 最多 32 路并发（可在「存储与分流策略」调整为 1–128），每分钟请求上限为并发数 × 240。/d/ 与 /d/chunk 的 GET、Range、HEAD 以及熔断 503 计入每日 Worker 请求；OPTIONS、健康检查和未匹配的 /d/ 404 不计入。下载计数每 10 次合并写入 D1，空闲后约 2.5 秒再刷出最后一批。计数写入失败时仅分享下载和公开接口返回 503。分享下载在总量 50,000 次时先暂停；公开 API 在 70,000 次熔断；站长已签名下载保留到 80,000 次；达到 90,000 次后仅保留登录、会话检查与健康检查。以上阈值均低于 Cloudflare 免费版每天 100,000 次。
+      </Alert>
+
       {/* TOTP 2FA Section */}
       <Card variant="outlined" sx={{ borderRadius: 2.5 }}>
         <CardContent>

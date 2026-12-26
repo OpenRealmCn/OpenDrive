@@ -18,7 +18,11 @@ export class TokenBucketLimiter {
     private readonly maxEntries = 2000
   ) {}
 
-  consume(key: string, nowMs = Date.now()): { allowed: boolean; retryAfterSec: number } {
+  consume(
+    key: string,
+    nowMs = Date.now(),
+    capacityOverride?: number
+  ): { allowed: boolean; retryAfterSec: number } {
     if (this.buckets.size > this.maxEntries) {
       // Evict oldest entries to bound isolate memory
       const cutoff = nowMs - 120_000;
@@ -30,11 +34,13 @@ export class TokenBucketLimiter {
       }
     }
 
+    const capacity = capacityOverride ?? this.capacity;
+    const refillPerMs = capacityOverride != null ? capacityOverride / 60_000 : this.refillPerMs;
     const existing = this.buckets.get(key);
-    let tokens = this.capacity;
+    let tokens = capacity;
     if (existing) {
       const elapsed = Math.max(0, nowMs - existing.lastRefillMs);
-      tokens = Math.min(this.capacity, existing.tokens + elapsed * this.refillPerMs);
+      tokens = Math.min(capacity, existing.tokens + elapsed * refillPerMs);
     }
 
     if (tokens >= 1) {
@@ -44,49 +50,154 @@ export class TokenBucketLimiter {
 
     this.buckets.set(key, { tokens, lastRefillMs: nowMs });
     const needed = 1 - tokens;
-    const retryAfterSec = Math.max(1, Math.ceil(needed / this.refillPerMs / 1000));
+    const retryAfterSec = Math.max(1, Math.ceil(needed / refillPerMs / 1000));
     return { allowed: false, retryAfterSec };
   }
 }
 
 export class ConcurrencyLimiter {
-  private readonly active = new Map<string, number[]>();
+  private readonly active = new Map<string, Map<number, number>>();
+  private nextSlotId = 1;
 
   constructor(
     private readonly maxConcurrent: number,
     private readonly staleMs = 45_000
   ) {}
 
-  private prune(key: string, now: number): number[] {
-    const kept = (this.active.get(key) ?? []).filter((t) => now - t < this.staleMs);
-    if (kept.length === 0) this.active.delete(key);
-    else this.active.set(key, kept);
-    return kept;
-  }
-
-  acquire(key: string): boolean {
-    const now = Date.now();
-    const cur = this.prune(key, now);
-    if (cur.length >= this.maxConcurrent) return false;
-    cur.push(now);
-    this.active.set(key, cur);
-    return true;
-  }
-
-  release(key: string): void {
-    const cur = this.active.get(key);
-    if (!cur || cur.length <= 1) {
-      this.active.delete(key);
-      return;
+  private prune(key: string, now: number): Map<number, number> {
+    const current = this.active.get(key) ?? new Map<number, number>();
+    for (const [slotId, startedAt] of current) {
+      if (now - startedAt >= this.staleMs) current.delete(slotId);
     }
-    cur.shift();
+    if (current.size === 0) this.active.delete(key);
+    else this.active.set(key, current);
+    return current;
+  }
+
+  acquire(key: string, maxConcurrent = this.maxConcurrent): number | null {
+    const now = Date.now();
+    const slots = this.prune(key, now);
+    if (slots.size >= maxConcurrent) return null;
+    const slotId = this.nextSlotId++;
+    slots.set(slotId, now);
+    this.active.set(key, slots);
+    return slotId;
+  }
+
+  release(key: string, slotId: number): void {
+    const slots = this.active.get(key);
+    if (!slots) return;
+    slots.delete(slotId);
+    if (slots.size === 0) this.active.delete(key);
   }
 }
 
-// SPEC §5.3: API 60 req/min, Download 30 req/min, Concurrent download per IP <= 4
+// SPEC §5.3: API 60 req/min. Download concurrency and RPM are split by signed
+// traffic class so IDM-style Range clients are not throttled inside the cap.
+// Owner concurrency stays 128. Owner RPM is 4800 so a single IP cannot burn the
+// daily 85k Worker hard-cap in a few minutes; /d/ Range requests are also kept
+// off that hard-cap counter. Share concurrency defaults to 32 (admin 1-128) and
+// share RPM scales at 240 req/min per allowed concurrent stream.
+export const OWNER_DOWNLOAD_MAX_CONCURRENT = 128;
+export const SHARE_DOWNLOAD_MAX_CONCURRENT_DEFAULT = 32;
+export const SHARE_DOWNLOAD_MAX_CONCURRENT_MIN = 1;
+export const SHARE_DOWNLOAD_MAX_CONCURRENT_MAX = 128;
+export const SHARE_DOWNLOAD_MAX_CONCURRENT = SHARE_DOWNLOAD_MAX_CONCURRENT_DEFAULT;
+export const OWNER_DOWNLOAD_RATE_PER_MIN = 4_800;
+export const SHARE_DOWNLOAD_RATE_PER_SLOT_PER_MIN = 240;
+export const SHARE_DOWNLOAD_RATE_PER_MIN =
+  SHARE_DOWNLOAD_MAX_CONCURRENT_DEFAULT * SHARE_DOWNLOAD_RATE_PER_SLOT_PER_MIN;
+export const UNSIGNED_DOWNLOAD_RATE_PER_MIN = 60;
+
+export type DownloadTrafficClass = 'owner' | 'share';
+
 const apiLimiter = new TokenBucketLimiter(60, 60 / 60_000);
-const downloadLimiter = new TokenBucketLimiter(30, 30 / 60_000);
-export const downloadConcurrency = new ConcurrencyLimiter(4);
+const ownerDownloadLimiter = new TokenBucketLimiter(
+  OWNER_DOWNLOAD_RATE_PER_MIN,
+  OWNER_DOWNLOAD_RATE_PER_MIN / 60_000
+);
+const shareDownloadLimiter = new TokenBucketLimiter(
+  SHARE_DOWNLOAD_RATE_PER_MIN,
+  SHARE_DOWNLOAD_RATE_PER_MIN / 60_000
+);
+const unsignedDownloadLimiter = new TokenBucketLimiter(
+  UNSIGNED_DOWNLOAD_RATE_PER_MIN,
+  UNSIGNED_DOWNLOAD_RATE_PER_MIN / 60_000
+);
+
+// Leak safety-net: long enough for a typical proxied Range on a slow link,
+// short enough that a missed release does not lock the IP for many minutes.
+const DOWNLOAD_SLOT_STALE_MS = 3 * 60_000;
+export const ownerDownloadConcurrency = new ConcurrencyLimiter(
+  OWNER_DOWNLOAD_MAX_CONCURRENT,
+  DOWNLOAD_SLOT_STALE_MS
+);
+export const shareDownloadConcurrency = new ConcurrencyLimiter(
+  SHARE_DOWNLOAD_MAX_CONCURRENT_MAX,
+  DOWNLOAD_SLOT_STALE_MS
+);
+
+export function downloadTrafficClass(shareToken: string | undefined | null): DownloadTrafficClass {
+  return shareToken ? 'share' : 'owner';
+}
+
+export function sanitizeShareDownloadMaxConcurrent(raw: unknown): number {
+  const n = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(n)) return SHARE_DOWNLOAD_MAX_CONCURRENT_DEFAULT;
+  return Math.max(
+    SHARE_DOWNLOAD_MAX_CONCURRENT_MIN,
+    Math.min(SHARE_DOWNLOAD_MAX_CONCURRENT_MAX, Math.round(n))
+  );
+}
+
+export function shareDownloadRatePerMin(concurrency: number): number {
+  return sanitizeShareDownloadMaxConcurrent(concurrency) * SHARE_DOWNLOAD_RATE_PER_SLOT_PER_MIN;
+}
+
+export function downloadConcurrencyLimit(
+  kind: DownloadTrafficClass,
+  shareMaxConcurrent = SHARE_DOWNLOAD_MAX_CONCURRENT_DEFAULT
+): number {
+  return kind === 'share'
+    ? sanitizeShareDownloadMaxConcurrent(shareMaxConcurrent)
+    : OWNER_DOWNLOAD_MAX_CONCURRENT;
+}
+
+export function consumeDownloadRateLimit(
+  kind: DownloadTrafficClass | 'unsigned',
+  ip: string,
+  nowMs = Date.now(),
+  shareMaxConcurrent = SHARE_DOWNLOAD_MAX_CONCURRENT_DEFAULT
+): { allowed: boolean; retryAfterSec: number } {
+  if (kind === 'owner') return ownerDownloadLimiter.consume(`dl:owner:${ip}`, nowMs);
+  if (kind === 'share') {
+    const rate = shareDownloadRatePerMin(shareMaxConcurrent);
+    return shareDownloadLimiter.consume(`dl:share:${rate}:${ip}`, nowMs, rate);
+  }
+  return unsignedDownloadLimiter.consume(`dl:unsigned:${ip}`, nowMs);
+}
+
+export function acquireDownloadSlot(
+  kind: DownloadTrafficClass,
+  ip: string,
+  shareMaxConcurrent = SHARE_DOWNLOAD_MAX_CONCURRENT_DEFAULT
+): number | null {
+  return kind === 'share'
+    ? shareDownloadConcurrency.acquire(
+        `share:${ip}`,
+        sanitizeShareDownloadMaxConcurrent(shareMaxConcurrent)
+      )
+    : ownerDownloadConcurrency.acquire(`owner:${ip}`);
+}
+
+export function releaseDownloadSlot(
+  kind: DownloadTrafficClass,
+  ip: string,
+  slotId: number
+): void {
+  if (kind === 'share') shareDownloadConcurrency.release(`share:${ip}`, slotId);
+  else ownerDownloadConcurrency.release(`owner:${ip}`, slotId);
+}
 
 // Authenticated admin control-plane requests (bulk uploads issue several requests per
 // file: precheck + init + sign-parts/chunks + complete) get a much larger bucket so that
@@ -111,16 +222,6 @@ export const apiRateLimit: MiddlewareHandler<{ Bindings: Env }> = async (c, next
   if (!res.allowed) {
     c.header('Retry-After', String(res.retryAfterSec));
     return jsonError(c, 'RATE_LIMITED', '请求过于频繁，请稍后再试', 429);
-  }
-  await next();
-};
-
-export const downloadRateLimit: MiddlewareHandler<{ Bindings: Env }> = async (c, next) => {
-  const ip = getClientIp(c);
-  const res = downloadLimiter.consume(`dl:${ip}`);
-  if (!res.allowed) {
-    c.header('Retry-After', String(res.retryAfterSec));
-    return jsonError(c, 'RATE_LIMITED', '下载请求过于频繁，请稍后再试', 429);
   }
   await next();
 };

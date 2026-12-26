@@ -10,6 +10,7 @@ import {
 import { isCdnEndpointRequest } from '../src/routes/download';
 import { readBoundedArrayBuffer } from '../src/routes/uploads';
 import { redactSensitiveError } from '../src/utils/range';
+import { resetDownloadQuotaBatchForTests } from '../src/utils/quota';
 import type { Env } from '../src/env';
 
 function createMockD1(initialState?: {
@@ -19,6 +20,8 @@ function createMockD1(initialState?: {
   const settings = new Map<string, string>();
   const quotaState = {
     workerRequests: initialState?.workerRequestsToday ?? 0,
+    downloadRequests: 0,
+    shareDownloadRequests: 0,
     r2ClassA: 0,
     r2ClassB: 0,
     cdnEgressBytes: 0,
@@ -35,7 +38,11 @@ function createMockD1(initialState?: {
         },
         async first<T>() {
           if (sql.includes('FROM quota_daily WHERE date_utc =')) {
-            return { worker_requests: quotaState.workerRequests } as T;
+            return {
+              worker_requests: quotaState.workerRequests,
+              download_requests: quotaState.downloadRequests,
+              share_download_requests: quotaState.shareDownloadRequests,
+            } as T;
           }
           if (sql.includes('FROM settings WHERE key =')) {
             const key = String(args[0]);
@@ -57,6 +64,8 @@ function createMockD1(initialState?: {
             quotaState.r2ClassA += Number(args[2] ?? 0);
             quotaState.r2ClassB += Number(args[3] ?? 0);
             quotaState.cdnEgressBytes += Number(args[4] ?? 0);
+            quotaState.downloadRequests += Number(args[6] ?? 0);
+            quotaState.shareDownloadRequests += Number(args[7] ?? 0);
           } else if (sql.includes('INSERT INTO settings')) {
             settings.set(String(args[0]), String(args[1]));
           } else if (sql.includes('DELETE FROM settings WHERE key =')) {
@@ -78,26 +87,46 @@ function createMockD1(initialState?: {
 describe('Review fix 1: /d/:fileId quota circuit breaker & HEAD accounting', () => {
   const secret = 'test-download-secret-key-32-bytes!!';
 
-  it('blocks public GET /d/:fileId with 503 when daily worker requests >= 85000', async () => {
-    const { db } = createMockD1({ workerRequestsToday: 85_000 });
-    const env = {
-      DB: db,
-      DOWNLOAD_SIGN_SECRET: secret,
-      SESSION_SECRET: secret,
-      WORKER_DAILY_SOFT_LIMIT: '70000',
-      WORKER_DAILY_HARD_LIMIT: '85000',
-    } as unknown as Env;
+  it('lets owner GET /d/:fileId continue at 70000 and blocks it at 80000', async () => {
+    resetDownloadQuotaBatchForTests();
+    const ownerEnv = (workerRequestsToday: number) => {
+      const { db } = createMockD1({
+        workerRequestsToday,
+        files: {
+          f1: {
+            id: 'f1',
+            name: 'demo.bin',
+            size: 1024,
+            mime: 'application/octet-stream',
+            driver: 'r2',
+            storage_key: 'files/f1',
+          },
+        },
+      });
+      return {
+        DB: db,
+        DOWNLOAD_SIGN_SECRET: secret,
+        SESSION_SECRET: secret,
+        WORKER_DAILY_SOFT_LIMIT: '70000',
+        WORKER_DAILY_HARD_LIMIT: '85000',
+      } as unknown as Env;
+    };
 
     const exp = Math.floor(Date.now() / 1000) + 600;
     const sig = await signDownloadParams(secret, { fileId: 'f1', exp, disp: 'attach', ep: 'dl-cf' });
-    const req = new Request(`https://dl-cf.example.com/d/f1?exp=${exp}&disp=attach&ep=dl-cf&sig=${sig}`);
-    const res = await workerEntry.fetch(req, env);
-    expect(res.status).toBe(503);
-    const body = (await res.json()) as { error?: { code?: string } };
+    const url = `https://dl-cf.example.com/d/f1?exp=${exp}&disp=attach&ep=dl-cf&sig=${sig}`;
+
+    const allowed = await workerEntry.fetch(new Request(url, { method: 'HEAD' }), ownerEnv(70_000));
+    expect(allowed.status).toBe(200);
+
+    const blocked = await workerEntry.fetch(new Request(url), ownerEnv(80_000));
+    expect(blocked.status).toBe(503);
+    const body = (await blocked.json()) as { error?: { code?: string } };
     expect(body.error?.code).toBe('WORKER_QUOTA_EXCEEDED');
   });
 
-  it('counts HEAD /d/:fileId into worker_requests', async () => {
+  it('counts HEAD /d/:fileId into worker_requests and download_requests', async () => {
+    resetDownloadQuotaBatchForTests();
     const { db, quotaState } = createMockD1({
       workerRequestsToday: 10,
       files: {
@@ -127,7 +156,11 @@ describe('Review fix 1: /d/:fileId quota circuit breaker & HEAD accounting', () 
     );
     const res = await workerEntry.fetch(req, env);
     expect(res.status).toBe(200);
+    const { flushDownloadQuota } = await import('../src/utils/quota');
+    await flushDownloadQuota(db, true);
     expect(quotaState.workerRequests).toBe(11);
+    expect(quotaState.downloadRequests).toBe(1);
+    resetDownloadQuotaBatchForTests();
   });
 });
 

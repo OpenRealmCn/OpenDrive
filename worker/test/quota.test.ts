@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { decideUploadDriver, StorageQuotaError } from '../src/drivers/router';
-import { evaluateQuotaCircuitBreaker } from '../src/middleware/quotaGuard';
+import { evaluateDownloadQuotaBreaker, evaluateQuotaCircuitBreaker } from '../src/middleware/quotaGuard';
 import { ConcurrencyLimiter, TokenBucketLimiter } from '../src/middleware/rateLimit';
 import { filterAvailableEndpoints } from '../src/utils/quota';
 
@@ -91,11 +91,33 @@ describe('CDN 80% auto-downgrade & Worker circuit breaker', () => {
     expect(filterAvailableEndpoints(endpoints, 8_000_000_000).map((e) => e.id)).toEqual(['dl-cf']);
   });
 
-  it('blocks public requests at 85k Worker daily hard limit while allowing admin', () => {
+  it('trips share downloads at 50k while reserving owner downloads until 80k', () => {
+    const share = evaluateDownloadQuotaBreaker({
+      workerRequestsToday: 50_000,
+      traffic: 'share',
+    });
+    expect(share.block).toBe(true);
+    expect(share.code).toBe('SHARE_DOWNLOAD_QUOTA_EXCEEDED');
+
+    const owner = evaluateDownloadQuotaBreaker({
+      workerRequestsToday: 50_000,
+      traffic: 'owner',
+    });
+    expect(owner.block).toBe(false);
+
+    const ownerHard = evaluateDownloadQuotaBreaker({
+      workerRequestsToday: 80_000,
+      traffic: 'owner',
+    });
+    expect(ownerHard.block).toBe(true);
+    expect(ownerHard.code).toBe('WORKER_QUOTA_EXCEEDED');
+  });
+
+  it('blocks public requests at 70k Worker daily hard limit while allowing admin', () => {
     const pub = evaluateQuotaCircuitBreaker({
-      workerRequestsToday: 85_000,
-      softLimit: 70_000,
-      hardLimit: 85_000,
+      workerRequestsToday: 70_000,
+      softLimit: 60_000,
+      hardLimit: 70_000,
       isAdmin: false,
       isWrite: false,
       isAdminSettingsRoute: false,
@@ -105,9 +127,9 @@ describe('CDN 80% auto-downgrade & Worker circuit breaker', () => {
     expect(pub.status).toBe(503);
 
     const admin = evaluateQuotaCircuitBreaker({
-      workerRequestsToday: 85_000,
-      softLimit: 70_000,
-      hardLimit: 85_000,
+      workerRequestsToday: 70_000,
+      softLimit: 60_000,
+      hardLimit: 70_000,
       isAdmin: true,
       isWrite: false,
       isAdminSettingsRoute: false,
@@ -117,7 +139,7 @@ describe('CDN 80% auto-downgrade & Worker circuit breaker', () => {
     expect(admin.softWarning).toBe(true);
   });
 
-  it('enforces token bucket & per-IP concurrency <= 4', () => {
+  it('enforces token bucket and concurrency limiter caps', () => {
     const bucket = new TokenBucketLimiter(2, 1 / 1000);
     expect(bucket.consume('ip1', 0).allowed).toBe(true);
     expect(bucket.consume('ip1', 0).allowed).toBe(true);
@@ -125,17 +147,21 @@ describe('CDN 80% auto-downgrade & Worker circuit breaker', () => {
     expect(bucket.consume('ip1', 1000).allowed).toBe(true);
 
     const conc = new ConcurrencyLimiter(4);
-    expect(conc.acquire('ip1')).toBe(true);
-    expect(conc.acquire('ip1')).toBe(true);
-    expect(conc.acquire('ip1')).toBe(true);
-    expect(conc.acquire('ip1')).toBe(true);
-    expect(conc.acquire('ip1')).toBe(false);
-    conc.release('ip1');
-    expect(conc.acquire('ip1')).toBe(true);
+    const s1 = conc.acquire('ip1');
+    const s2 = conc.acquire('ip1');
+    const s3 = conc.acquire('ip1');
+    const s4 = conc.acquire('ip1');
+    expect(s1).toEqual(expect.any(Number));
+    expect(s2).toEqual(expect.any(Number));
+    expect(s3).toEqual(expect.any(Number));
+    expect(s4).toEqual(expect.any(Number));
+    expect(conc.acquire('ip1')).toBeNull();
+    conc.release('ip1', s2!);
+    expect(conc.acquire('ip1')).toEqual(expect.any(Number));
   });
 });
 
-import { sanitizeUploadConfig } from '../src/utils/quota';
+import { getShareDownloadMaxConcurrent, sanitizeUploadConfig } from '../src/utils/quota';
 import { DEFAULT_UPLOAD_CONFIG } from '@shared/types';
 
 describe('sanitizeUploadConfig validation & clamping', () => {
@@ -174,5 +200,61 @@ describe('sanitizeUploadConfig validation & clamping', () => {
     expect(res.maxRetries).toBe(7);
     expect(res.stallTimeoutSec).toBe(90);
     expect(res.autoDowngradeOn429).toBe(true);
+  });
+});
+
+describe('share download concurrency setting', () => {
+  it('defaults to 32 and clamps stored values to 1-128', async () => {
+    const settings = new Map<string, string>();
+    const db = {
+      prepare() {
+        let key = '';
+        const stmt = {
+          bind(value: string) {
+            key = value;
+            return stmt;
+          },
+          async first<T>() {
+            const val = settings.get(key);
+            return (val !== undefined ? { value: val } : null) as T;
+          },
+        };
+        return stmt;
+      },
+    } as unknown as D1Database;
+
+    const { clearShareDownloadMaxConcurrentCache } = await import('../src/utils/quota');
+    clearShareDownloadMaxConcurrentCache();
+    expect(await getShareDownloadMaxConcurrent(db)).toBe(32);
+    settings.set('share_download_max_concurrent', JSON.stringify(8));
+    clearShareDownloadMaxConcurrentCache();
+    expect(await getShareDownloadMaxConcurrent(db)).toBe(8);
+    settings.set('share_download_max_concurrent', JSON.stringify(999));
+    clearShareDownloadMaxConcurrentCache();
+    expect(await getShareDownloadMaxConcurrent(db)).toBe(32);
+    settings.set('share_download_max_concurrent', JSON.stringify(0));
+    clearShareDownloadMaxConcurrentCache();
+    expect(await getShareDownloadMaxConcurrent(db)).toBe(32);
+    settings.set('share_download_max_concurrent', JSON.stringify(null));
+    clearShareDownloadMaxConcurrentCache();
+    expect(await getShareDownloadMaxConcurrent(db)).toBe(32);
+  });
+
+  it('falls back to 32 when the settings read throws', async () => {
+    const db = {
+      prepare() {
+        return {
+          bind() {
+            return this;
+          },
+          async first() {
+            throw new Error('D1 unavailable');
+          },
+        };
+      },
+    } as unknown as D1Database;
+    const { clearShareDownloadMaxConcurrentCache } = await import('../src/utils/quota');
+    clearShareDownloadMaxConcurrentCache();
+    expect(await getShareDownloadMaxConcurrent(db)).toBe(32);
   });
 });

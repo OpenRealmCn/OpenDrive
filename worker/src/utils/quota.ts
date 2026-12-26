@@ -105,6 +105,44 @@ export async function getSiteConfig(db: D1Database): Promise<SiteConfig> {
   return sanitizeSiteConfig(stored, DEFAULT_SITE_CONFIG);
 }
 
+export const SHARE_DOWNLOAD_CONCURRENCY_SETTING_KEY = 'share_download_max_concurrent';
+export const SHARE_DOWNLOAD_CONCURRENCY_DEFAULT = 32;
+const SHARE_DOWNLOAD_CONCURRENCY_CACHE_MS = 5_000;
+
+let shareDownloadConcurrencyCache: { value: number; expiresAt: number } | null = null;
+
+export function clearShareDownloadMaxConcurrentCache(): void {
+  shareDownloadConcurrencyCache = null;
+}
+
+export function parseShareDownloadMaxConcurrent(stored: unknown): number {
+  if (typeof stored !== 'number' || !Number.isInteger(stored) || stored < 1 || stored > 128) {
+    return SHARE_DOWNLOAD_CONCURRENCY_DEFAULT;
+  }
+  return stored;
+}
+
+export async function getShareDownloadMaxConcurrent(db: D1Database): Promise<number> {
+  const now = Date.now();
+  if (shareDownloadConcurrencyCache && shareDownloadConcurrencyCache.expiresAt > now) {
+    return shareDownloadConcurrencyCache.value;
+  }
+  try {
+    const stored = await getSetting<unknown>(db, SHARE_DOWNLOAD_CONCURRENCY_SETTING_KEY, null);
+    const value =
+      stored === null || stored === undefined
+        ? SHARE_DOWNLOAD_CONCURRENCY_DEFAULT
+        : parseShareDownloadMaxConcurrent(stored);
+    shareDownloadConcurrencyCache = {
+      value,
+      expiresAt: now + SHARE_DOWNLOAD_CONCURRENCY_CACHE_MS,
+    };
+    return value;
+  } catch {
+    return SHARE_DOWNLOAD_CONCURRENCY_DEFAULT;
+  }
+}
+
 function clampInt(val: unknown, min: number, max: number, fallback: number): number {
   if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
   return Math.max(min, Math.min(max, Math.round(val)));
@@ -223,6 +261,8 @@ export function getUtcMonthPrefix(now = new Date()): string {
 
 export interface QuotaDelta {
   workerRequests?: number;
+  downloadRequests?: number;
+  shareDownloadRequests?: number;
   r2ClassA?: number;
   r2ClassB?: number;
   tgUploads?: number;
@@ -235,27 +275,31 @@ export async function recordQuotaDelta(
   now = new Date()
 ): Promise<void> {
   const wr = delta.workerRequests ?? 0;
+  const dl = delta.downloadRequests ?? 0;
+  const shareDl = delta.shareDownloadRequests ?? 0;
   const ra = delta.r2ClassA ?? 0;
   const rb = delta.r2ClassB ?? 0;
   const tg = delta.tgUploads ?? 0;
   const cdn = delta.cdnEgressBytes ?? 0;
-  if (wr === 0 && ra === 0 && rb === 0 && tg === 0 && cdn === 0) return;
+  if (wr === 0 && dl === 0 && shareDl === 0 && ra === 0 && rb === 0 && tg === 0 && cdn === 0) return;
 
   const dateUtc = getUtcDateStr(now);
   const ts = now.getTime();
   await db
     .prepare(
-      `INSERT INTO quota_daily (date_utc, worker_requests, r2_class_a, r2_class_b, tg_uploads, cdn_egress_bytes, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO quota_daily (date_utc, worker_requests, r2_class_a, r2_class_b, tg_uploads, cdn_egress_bytes, download_requests, share_download_requests, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(date_utc) DO UPDATE SET
          worker_requests = worker_requests + excluded.worker_requests,
          r2_class_a = r2_class_a + excluded.r2_class_a,
          r2_class_b = r2_class_b + excluded.r2_class_b,
          tg_uploads = tg_uploads + excluded.tg_uploads,
          cdn_egress_bytes = cdn_egress_bytes + excluded.cdn_egress_bytes,
+         download_requests = download_requests + excluded.download_requests,
+         share_download_requests = share_download_requests + excluded.share_download_requests,
          updated_at = excluded.updated_at`
     )
-    .bind(dateUtc, wr, ra, rb, tg, cdn, ts)
+    .bind(dateUtc, wr, ra, rb, tg, cdn, dl, shareDl, ts)
     .run();
 }
 
@@ -372,11 +416,164 @@ export async function getMonthlyQuota(db: D1Database, now = new Date()): Promise
 }
 
 export async function getTodayWorkerRequests(db: D1Database, now = new Date()): Promise<number> {
+  const usage = await getTodayQuotaUsage(db, now);
+  return usage.workerRequests;
+}
+
+export interface TodayQuotaUsage {
+  workerRequests: number;
+  downloadRequests: number;
+  shareDownloadRequests: number;
+}
+
+export async function getTodayQuotaUsage(db: D1Database, now = new Date()): Promise<TodayQuotaUsage> {
   const row = await db
-    .prepare('SELECT worker_requests FROM quota_daily WHERE date_utc = ?')
+    .prepare(
+      'SELECT worker_requests, download_requests, share_download_requests FROM quota_daily WHERE date_utc = ?'
+    )
     .bind(getUtcDateStr(now))
-    .first<{ worker_requests: number }>();
-  return Number(row?.worker_requests ?? 0);
+    .first<{
+      worker_requests: number;
+      download_requests?: number;
+      share_download_requests?: number;
+    }>();
+  return {
+    workerRequests: Number(row?.worker_requests ?? 0),
+    downloadRequests: Number(row?.download_requests ?? 0),
+    shareDownloadRequests: Number(row?.share_download_requests ?? 0),
+  };
+}
+
+/** Flush download counters after this many noted requests in one isolate. */
+export const DOWNLOAD_QUOTA_FLUSH_EVERY_N = 10;
+/** Delayed end-of-batch flush after the last request in an isolate. */
+export const DOWNLOAD_QUOTA_FLUSH_DELAY_MS = 2_500;
+/** Short backoff before retrying a failed counter flush. */
+export const DOWNLOAD_QUOTA_RETRY_BACKOFF_MS = 1_000;
+
+interface PendingDownloadQuota {
+  dateUtc: string;
+  workerRequests: number;
+  downloadRequests: number;
+  shareDownloadRequests: number;
+  noted: number;
+  lastFlushMs: number;
+}
+
+function emptyPending(now = Date.now()): PendingDownloadQuota {
+  return {
+    dateUtc: getUtcDateStr(new Date(now)),
+    workerRequests: 0,
+    downloadRequests: 0,
+    shareDownloadRequests: 0,
+    noted: 0,
+    lastFlushMs: now,
+  };
+}
+
+let pendingDownloadQuota = emptyPending();
+let downloadQuotaWriteFailed = false;
+let lastFailedFlushMs = 0;
+let delayedFlush: Promise<void> | null = null;
+let flushGeneration = 0;
+
+export function resetDownloadQuotaBatchForTests(): void {
+  pendingDownloadQuota = emptyPending();
+  downloadQuotaWriteFailed = false;
+  lastFailedFlushMs = 0;
+  delayedFlush = null;
+  flushGeneration += 1;
+}
+
+export function hasPendingDownloadQuota(): boolean {
+  return pendingDownloadQuota.noted > 0;
+}
+
+export function isDownloadQuotaWriteFailed(): boolean {
+  return downloadQuotaWriteFailed;
+}
+
+export function noteDownloadQuota(delta: {
+  workerRequests?: number;
+  downloadRequests?: number;
+  shareDownloadRequests?: number;
+}): void {
+  const today = getUtcDateStr();
+  if (pendingDownloadQuota.dateUtc !== today) {
+    pendingDownloadQuota = emptyPending();
+  }
+  pendingDownloadQuota.workerRequests += delta.workerRequests ?? 0;
+  pendingDownloadQuota.downloadRequests += delta.downloadRequests ?? 0;
+  pendingDownloadQuota.shareDownloadRequests += delta.shareDownloadRequests ?? 0;
+  pendingDownloadQuota.noted += 1;
+}
+
+export async function flushDownloadQuota(
+  db: D1Database,
+  force = false,
+  nowMs = Date.now()
+): Promise<boolean> {
+  if (pendingDownloadQuota.noted === 0) return !downloadQuotaWriteFailed;
+  if (
+    downloadQuotaWriteFailed &&
+    nowMs - lastFailedFlushMs < DOWNLOAD_QUOTA_RETRY_BACKOFF_MS
+  ) {
+    return false;
+  }
+  const due = force || pendingDownloadQuota.noted >= DOWNLOAD_QUOTA_FLUSH_EVERY_N;
+  if (!due) return !downloadQuotaWriteFailed;
+
+  const snap = { ...pendingDownloadQuota };
+  pendingDownloadQuota = emptyPending(nowMs);
+  try {
+    await recordQuotaDelta(db, {
+      workerRequests: snap.workerRequests,
+      downloadRequests: snap.downloadRequests,
+      shareDownloadRequests: snap.shareDownloadRequests,
+    });
+    downloadQuotaWriteFailed = false;
+    lastFailedFlushMs = 0;
+    return true;
+  } catch (err) {
+    pendingDownloadQuota.workerRequests += snap.workerRequests;
+    pendingDownloadQuota.downloadRequests += snap.downloadRequests;
+    pendingDownloadQuota.shareDownloadRequests += snap.shareDownloadRequests;
+    pendingDownloadQuota.noted += snap.noted;
+    downloadQuotaWriteFailed = true;
+    lastFailedFlushMs = nowMs;
+    console.error('Download quota flush failed:', err);
+    return false;
+  }
+}
+
+export function scheduleDownloadQuotaFlush(
+  db: D1Database,
+  waitUntil?: (promise: Promise<unknown>) => void
+): void {
+  if (pendingDownloadQuota.noted === 0 || delayedFlush) return;
+  const generation = flushGeneration;
+  const task = (async () => {
+    await new Promise((resolve) => setTimeout(resolve, DOWNLOAD_QUOTA_FLUSH_DELAY_MS));
+    if (generation !== flushGeneration) return;
+    delayedFlush = null;
+    await flushDownloadQuota(db, true);
+    if (pendingDownloadQuota.noted > 0) {
+      scheduleDownloadQuotaFlush(db, waitUntil);
+    }
+  })();
+  delayedFlush = task;
+  if (waitUntil) waitUntil(task);
+  else void task;
+}
+
+export async function getEffectiveQuotaUsage(db: D1Database): Promise<TodayQuotaUsage> {
+  const persisted = await getTodayQuotaUsage(db);
+  return {
+    workerRequests: persisted.workerRequests + pendingDownloadQuota.workerRequests,
+    downloadRequests: persisted.downloadRequests + pendingDownloadQuota.downloadRequests,
+    shareDownloadRequests:
+      persisted.shareDownloadRequests + pendingDownloadQuota.shareDownloadRequests,
+  };
 }
 
 export async function getR2UsedBytes(db: D1Database): Promise<number> {
@@ -440,6 +637,7 @@ export async function buildQuotaStatus(env: Env, now = new Date()): Promise<Quot
     publicShareCache,
     siteConfig,
     uploadConfig,
+    shareDownloadMaxConcurrent,
     telegramStats,
     r2RoutingLimits,
   ] = await Promise.all([
@@ -454,6 +652,7 @@ export async function buildQuotaStatus(env: Env, now = new Date()): Promise<Quot
     getSetting<boolean>(env.DB, 'public_share_cache_enabled', false),
     getSiteConfig(env.DB),
     getUploadConfig(env.DB),
+    getShareDownloadMaxConcurrent(env.DB),
     getTelegramStorageStats(env),
     getEffectiveR2Limits(env),
   ]);
@@ -516,6 +715,7 @@ export async function buildQuotaStatus(env: Env, now = new Date()): Promise<Quot
     telegramUploadsMonth: monthly.tgUploads,
     siteConfig,
     uploadConfig,
+    shareDownloadMaxConcurrent,
     telegramStats,
     r2RoutingLimits,
     dedupStats,
