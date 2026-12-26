@@ -91,33 +91,33 @@ describe('CDN 80% auto-downgrade & Worker circuit breaker', () => {
     expect(filterAvailableEndpoints(endpoints, 8_000_000_000).map((e) => e.id)).toEqual(['dl-cf']);
   });
 
-  it('trips share downloads at 60k while reserving owner downloads until 95k', () => {
+  it('trips share downloads at 50k while reserving owner downloads until 80k', () => {
     const share = evaluateDownloadQuotaBreaker({
-      workerRequestsToday: 60_000,
+      workerRequestsToday: 50_000,
       traffic: 'share',
     });
     expect(share.block).toBe(true);
     expect(share.code).toBe('SHARE_DOWNLOAD_QUOTA_EXCEEDED');
 
     const owner = evaluateDownloadQuotaBreaker({
-      workerRequestsToday: 60_000,
+      workerRequestsToday: 50_000,
       traffic: 'owner',
     });
     expect(owner.block).toBe(false);
 
     const ownerHard = evaluateDownloadQuotaBreaker({
-      workerRequestsToday: 95_000,
+      workerRequestsToday: 80_000,
       traffic: 'owner',
     });
     expect(ownerHard.block).toBe(true);
     expect(ownerHard.code).toBe('WORKER_QUOTA_EXCEEDED');
   });
 
-  it('blocks public requests at 85k Worker daily hard limit while allowing admin', () => {
+  it('blocks public requests at 70k Worker daily hard limit while allowing admin', () => {
     const pub = evaluateQuotaCircuitBreaker({
-      workerRequestsToday: 85_000,
-      softLimit: 70_000,
-      hardLimit: 85_000,
+      workerRequestsToday: 70_000,
+      softLimit: 60_000,
+      hardLimit: 70_000,
       isAdmin: false,
       isWrite: false,
       isAdminSettingsRoute: false,
@@ -127,9 +127,9 @@ describe('CDN 80% auto-downgrade & Worker circuit breaker', () => {
     expect(pub.status).toBe(503);
 
     const admin = evaluateQuotaCircuitBreaker({
-      workerRequestsToday: 85_000,
-      softLimit: 70_000,
-      hardLimit: 85_000,
+      workerRequestsToday: 70_000,
+      softLimit: 60_000,
+      hardLimit: 70_000,
       isAdmin: true,
       isWrite: false,
       isAdminSettingsRoute: false,

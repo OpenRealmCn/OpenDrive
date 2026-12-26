@@ -444,6 +444,101 @@ export async function getTodayQuotaUsage(db: D1Database, now = new Date()): Prom
   };
 }
 
+/** Flush download counters after this many noted requests in one isolate. */
+export const DOWNLOAD_QUOTA_FLUSH_EVERY_N = 25;
+/** Or flush at least this often while traffic is sparse. */
+export const DOWNLOAD_QUOTA_FLUSH_EVERY_MS = 3_000;
+
+interface PendingDownloadQuota {
+  dateUtc: string;
+  workerRequests: number;
+  downloadRequests: number;
+  shareDownloadRequests: number;
+  noted: number;
+  lastFlushMs: number;
+}
+
+function emptyPending(now = Date.now()): PendingDownloadQuota {
+  return {
+    dateUtc: getUtcDateStr(new Date(now)),
+    workerRequests: 0,
+    downloadRequests: 0,
+    shareDownloadRequests: 0,
+    noted: 0,
+    lastFlushMs: now,
+  };
+}
+
+let pendingDownloadQuota = emptyPending();
+let downloadQuotaWriteFailed = false;
+
+export function resetDownloadQuotaBatchForTests(): void {
+  pendingDownloadQuota = emptyPending();
+  downloadQuotaWriteFailed = false;
+}
+
+export function isDownloadQuotaWriteFailed(): boolean {
+  return downloadQuotaWriteFailed;
+}
+
+export function noteDownloadQuota(delta: {
+  workerRequests?: number;
+  downloadRequests?: number;
+  shareDownloadRequests?: number;
+}): void {
+  const today = getUtcDateStr();
+  if (pendingDownloadQuota.dateUtc !== today) {
+    pendingDownloadQuota = emptyPending();
+  }
+  pendingDownloadQuota.workerRequests += delta.workerRequests ?? 0;
+  pendingDownloadQuota.downloadRequests += delta.downloadRequests ?? 0;
+  pendingDownloadQuota.shareDownloadRequests += delta.shareDownloadRequests ?? 0;
+  pendingDownloadQuota.noted += 1;
+}
+
+export async function flushDownloadQuota(
+  db: D1Database,
+  force = false,
+  nowMs = Date.now()
+): Promise<boolean> {
+  if (pendingDownloadQuota.noted === 0) return !downloadQuotaWriteFailed;
+  const due =
+    force ||
+    pendingDownloadQuota.noted >= DOWNLOAD_QUOTA_FLUSH_EVERY_N ||
+    nowMs - pendingDownloadQuota.lastFlushMs >= DOWNLOAD_QUOTA_FLUSH_EVERY_MS;
+  if (!due) return !downloadQuotaWriteFailed;
+
+  const snap = { ...pendingDownloadQuota };
+  pendingDownloadQuota = emptyPending(nowMs);
+  try {
+    await recordQuotaDelta(db, {
+      workerRequests: snap.workerRequests,
+      downloadRequests: snap.downloadRequests,
+      shareDownloadRequests: snap.shareDownloadRequests,
+    });
+    downloadQuotaWriteFailed = false;
+    return true;
+  } catch (err) {
+    pendingDownloadQuota.workerRequests += snap.workerRequests;
+    pendingDownloadQuota.downloadRequests += snap.downloadRequests;
+    pendingDownloadQuota.shareDownloadRequests += snap.shareDownloadRequests;
+    pendingDownloadQuota.noted += snap.noted;
+    downloadQuotaWriteFailed = true;
+    console.error('Download quota flush failed:', err);
+    return false;
+  }
+}
+
+export async function getEffectiveQuotaUsage(db: D1Database): Promise<TodayQuotaUsage> {
+  const persisted = await getTodayQuotaUsage(db);
+  return {
+    workerRequests: persisted.workerRequests + pendingDownloadQuota.workerRequests,
+    downloadRequests: persisted.downloadRequests + pendingDownloadQuota.downloadRequests,
+    shareDownloadRequests:
+      persisted.shareDownloadRequests + pendingDownloadQuota.shareDownloadRequests,
+  };
+}
+
 export async function getR2UsedBytes(db: D1Database): Promise<number> {
   const row = await db
     .prepare(

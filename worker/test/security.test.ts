@@ -10,6 +10,7 @@ import {
 import { isCdnEndpointRequest } from '../src/routes/download';
 import { readBoundedArrayBuffer } from '../src/routes/uploads';
 import { redactSensitiveError } from '../src/utils/range';
+import { resetDownloadQuotaBatchForTests } from '../src/utils/quota';
 import type { Env } from '../src/env';
 
 function createMockD1(initialState?: {
@@ -86,7 +87,8 @@ function createMockD1(initialState?: {
 describe('Review fix 1: /d/:fileId quota circuit breaker & HEAD accounting', () => {
   const secret = 'test-download-secret-key-32-bytes!!';
 
-  it('lets owner GET /d/:fileId continue at 85000 and blocks it at 95000', async () => {
+  it('lets owner GET /d/:fileId continue at 70000 and blocks it at 80000', async () => {
+    resetDownloadQuotaBatchForTests();
     const ownerEnv = (workerRequestsToday: number) => {
       const { db } = createMockD1({
         workerRequestsToday,
@@ -114,16 +116,17 @@ describe('Review fix 1: /d/:fileId quota circuit breaker & HEAD accounting', () 
     const sig = await signDownloadParams(secret, { fileId: 'f1', exp, disp: 'attach', ep: 'dl-cf' });
     const url = `https://dl-cf.example.com/d/f1?exp=${exp}&disp=attach&ep=dl-cf&sig=${sig}`;
 
-    const allowed = await workerEntry.fetch(new Request(url, { method: 'HEAD' }), ownerEnv(85_000));
+    const allowed = await workerEntry.fetch(new Request(url, { method: 'HEAD' }), ownerEnv(70_000));
     expect(allowed.status).toBe(200);
 
-    const blocked = await workerEntry.fetch(new Request(url), ownerEnv(95_000));
+    const blocked = await workerEntry.fetch(new Request(url), ownerEnv(80_000));
     expect(blocked.status).toBe(503);
     const body = (await blocked.json()) as { error?: { code?: string } };
     expect(body.error?.code).toBe('WORKER_QUOTA_EXCEEDED');
   });
 
   it('counts HEAD /d/:fileId into worker_requests and download_requests', async () => {
+    resetDownloadQuotaBatchForTests();
     const { db, quotaState } = createMockD1({
       workerRequestsToday: 10,
       files: {
@@ -153,8 +156,11 @@ describe('Review fix 1: /d/:fileId quota circuit breaker & HEAD accounting', () 
     );
     const res = await workerEntry.fetch(req, env);
     expect(res.status).toBe(200);
+    const { flushDownloadQuota } = await import('../src/utils/quota');
+    await flushDownloadQuota(db, true);
     expect(quotaState.workerRequests).toBe(11);
     expect(quotaState.downloadRequests).toBe(1);
+    resetDownloadQuotaBatchForTests();
   });
 });
 

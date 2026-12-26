@@ -287,7 +287,7 @@ OpenDrive 内置兼容 RFC 4918 Class 1 / 2 的 WebDAV 服务端（含 `LOCK/UNL
 - **每日自动备份与一键恢复**：Cloudflare Cron（`0 19 * * *`，即北京时间次日 03:00）与自部署定时任务自动将 D1/SQLite 全库表导出为 gzip JSON 存入 R2 `backups/` 目录并按保留份数自动轮转；后台支持手动触发、下载备份或上传恢复。
 - **Telegram 运维告警**：复用 `TG_BOT_TOKEN`，在后台「备份与告警」中配置接收告警的 Chat ID（或设置 `TG_NOTIFY_CHAT_ID`），支持配额预警/严重阈值告警、连续登录失败告警、备份失败告警与一键测试通知。
 - **下载并发与频控**：按服务端签发的下载链接 / 分片凭证区分流量类型。站长本人下载单 IP 最多 **128** 路并发、每分钟 **4800** 次请求；分享访客默认单 IP 最多 **32** 路并发（管理后台可调 1–128），每分钟请求上限为该并发数 × **240**（默认 7680）。无效或过期签名仍按每分钟 60 次限制。
-- **每日请求熔断（UTC 重置，均低于 Cloudflare Workers Free 的 100,000 次/天）**：每一次进入 Worker 的请求都计入 `worker_requests`，包括 `/d/:fileId` 与 `/d/chunk` 的完整 GET、Range 和 HEAD。`/d/` 请求同时记入 `download_requests`；已验签的分享下载再记入 `share_download_requests`。公开 API 在 **85,000** 次熔断；分享 `/d/` 在总量达到 **60,000** 次时先暂停；站长已签名 `/d/` 保留到 **95,000** 次；登录、`/api/health`、`/api/auth/me` 与 `/api/auth/logout` 不熔断。这样分享流量不能占满全天额度，站长仍可登录并下载。
+- **每日请求熔断（UTC 重置，均低于 Cloudflare Workers Free 的 100,000 次/天）**：计入 `worker_requests` 的是 `/d/:fileId` 与 `/d/chunk` 的 GET、Range、HEAD（含签名失败、416 和熔断 503），以及走配额中间件的 API / WebDAV / CDN 回源请求。`OPTIONS`、`/api/health`、未匹配的 `/d/` 404 不计入。`/d/` 请求同时记入 `download_requests`；已验签的分享下载再记入 `share_download_requests`。下载计数在 isolate 内合并，每 25 次或每 3 秒用一次 UPSERT 刷入 D1，避免按次写满免费版每天 100,000 行写入。计数写入失败时，分享下载和公开接口返回 503。分享 `/d/` 在总量 **50,000** 次时先暂停；公开 API 在 **70,000** 次熔断；站长已签名 `/d/` 保留到 **80,000** 次；总量达到 **90,000** 次后，除登录、`/api/auth/me`、`/api/auth/logout` 与 `/api/health` 外全部熔断。
 
 ## ⚙️ 环境变量与 Secrets 说明
 

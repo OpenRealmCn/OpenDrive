@@ -1,16 +1,27 @@
 import type { MiddlewareHandler } from 'hono';
 import type { Env } from '../env';
 import { parseIntEnv } from '../env';
-import { getSetting, getTodayQuotaUsage } from '../utils/quota';
+import {
+  flushDownloadQuota,
+  getEffectiveQuotaUsage,
+  getSetting,
+  isDownloadQuotaWriteFailed,
+  noteDownloadQuota,
+} from '../utils/quota';
 import { jsonError } from '../utils/range';
 import { verifyAdminCookie } from './auth';
 
 /** Cloudflare Workers Free daily inbound request cap. */
 export const WORKER_FREE_DAILY_LIMIT = 100_000;
 /** Share /d/ traffic stops here so owner downloads and API/login keep a reserved band. */
-export const SHARE_DOWNLOAD_DAILY_LIMIT = 60_000;
-/** Owner signed /d/ traffic stops here, still below the free-tier 100k cap. */
-export const OWNER_DOWNLOAD_DAILY_LIMIT = 95_000;
+export const SHARE_DOWNLOAD_DAILY_LIMIT = 50_000;
+/** Public API / WebDAV / CDN origin stop here. */
+export const PUBLIC_API_DAILY_LIMIT = 70_000;
+/** Owner signed /d/ traffic stops here. */
+export const OWNER_DOWNLOAD_DAILY_LIMIT = 80_000;
+/** Near the free-tier cap, reject everything except login/me/logout/health. */
+export const GLOBAL_REJECT_DAILY_LIMIT = 90_000;
+export const WORKER_DAILY_SOFT_LIMIT_DEFAULT = 60_000;
 
 export interface CircuitBreakerDecision {
   block: boolean;
@@ -90,19 +101,31 @@ export function evaluateDownloadQuotaBreaker(input: {
   return { block: false, softWarning };
 }
 
-/**
- * Enforce Worker daily hard limit for public routes and read-only circuit breaker.
- * /d/* uses a higher owner ceiling; share downloads are cut earlier in the download handler.
- */
-export const quotaGuard: MiddlewareHandler<{ Bindings: Env }> = async (c, next) => {
-  const path = c.req.path;
-  // Never block health probe or admin login/me
-  if (
+function isQuotaExemptPath(path: string): boolean {
+  return (
     path === '/api/health' ||
     path === '/api/auth/login' ||
     path === '/api/auth/me' ||
     path === '/api/auth/logout'
-  ) {
+  );
+}
+
+async function rejectAndCount(
+  c: Parameters<MiddlewareHandler<{ Bindings: Env }>>[0],
+  code: string,
+  message: string
+): Promise<Response> {
+  noteDownloadQuota({ workerRequests: 1 });
+  await flushDownloadQuota(c.env.DB);
+  return jsonError(c, code, message, 503);
+}
+
+/**
+ * Enforce Worker daily hard limit for public routes and read-only circuit breaker.
+ */
+export const quotaGuard: MiddlewareHandler<{ Bindings: Env }> = async (c, next) => {
+  const path = c.req.path;
+  if (isQuotaExemptPath(path)) {
     await next();
     return;
   }
@@ -112,14 +135,37 @@ export const quotaGuard: MiddlewareHandler<{ Bindings: Env }> = async (c, next) 
   const isAdminSettingsRoute = path === '/api/admin/settings';
   const isDownloadPath = path === '/d' || path.startsWith('/d/');
 
+  await flushDownloadQuota(c.env.DB);
   const [usage, readOnly] = await Promise.all([
-    getTodayQuotaUsage(c.env.DB),
-    getSetting<boolean>(c.env.DB, 'read_only_circuit_breaker', false),
+    getEffectiveQuotaUsage(c.env.DB),
+    getSetting<boolean>(c.env.DB, 'read_only_circuit_breaker', false).catch(() => false),
   ]);
   const requestsToday = usage.workerRequests;
 
-  const softLimit = parseIntEnv(c.env.WORKER_DAILY_SOFT_LIMIT, 70_000);
-  const hardLimit = parseIntEnv(c.env.WORKER_DAILY_HARD_LIMIT, 85_000);
+  const softLimit = Math.min(
+    parseIntEnv(c.env.WORKER_DAILY_SOFT_LIMIT, WORKER_DAILY_SOFT_LIMIT_DEFAULT),
+    WORKER_DAILY_SOFT_LIMIT_DEFAULT
+  );
+  const publicHardLimit = Math.min(
+    parseIntEnv(c.env.WORKER_DAILY_HARD_LIMIT, PUBLIC_API_DAILY_LIMIT),
+    PUBLIC_API_DAILY_LIMIT
+  );
+
+  if (isDownloadQuotaWriteFailed()) {
+    return rejectAndCount(
+      c,
+      'QUOTA_WRITE_FAILED',
+      '今日请求计数写入失败，公开访问已临时熔断'
+    );
+  }
+
+  if (requestsToday >= GLOBAL_REJECT_DAILY_LIMIT) {
+    return rejectAndCount(
+      c,
+      'WORKER_QUOTA_EXCEEDED',
+      '今日免费请求额度已接近上限，除登录与健康检查外已临时熔断'
+    );
+  }
 
   if (isDownloadPath) {
     const downloadDecision = evaluateDownloadQuotaBreaker({
@@ -130,11 +176,10 @@ export const quotaGuard: MiddlewareHandler<{ Bindings: Env }> = async (c, next) 
       c.header('X-OpenDrive-Quota-Warning', 'worker-daily-soft-limit');
     }
     if (downloadDecision.block) {
-      return jsonError(
+      return rejectAndCount(
         c,
         downloadDecision.code ?? 'WORKER_QUOTA_EXCEEDED',
-        downloadDecision.message ?? '服务临时熔断',
-        downloadDecision.status ?? 503
+        downloadDecision.message ?? '服务临时熔断'
       );
     }
     await next();
@@ -142,14 +187,14 @@ export const quotaGuard: MiddlewareHandler<{ Bindings: Env }> = async (c, next) 
   }
 
   let isAdmin = false;
-  if (requestsToday >= hardLimit) {
+  if (requestsToday >= publicHardLimit) {
     isAdmin = await verifyAdminCookie(c);
   }
 
   const decision = evaluateQuotaCircuitBreaker({
     workerRequestsToday: requestsToday,
     softLimit,
-    hardLimit,
+    hardLimit: publicHardLimit,
     isAdmin,
     isWrite,
     isAdminSettingsRoute,
@@ -161,11 +206,10 @@ export const quotaGuard: MiddlewareHandler<{ Bindings: Env }> = async (c, next) 
   }
 
   if (decision.block) {
-    return jsonError(
+    return rejectAndCount(
       c,
       decision.code ?? 'QUOTA_EXCEEDED',
-      decision.message ?? '服务临时熔断',
-      decision.status ?? 503
+      decision.message ?? '服务临时熔断'
     );
   }
 

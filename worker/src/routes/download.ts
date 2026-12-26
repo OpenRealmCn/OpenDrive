@@ -29,7 +29,10 @@ import {
   getMonthlyQuota,
   getSetting,
   getShareDownloadMaxConcurrent,
-  getTodayQuotaUsage,
+  flushDownloadQuota,
+  getEffectiveQuotaUsage,
+  isDownloadQuotaWriteFailed,
+  noteDownloadQuota,
   recordQuotaDelta,
 } from '../utils/quota';
 import {
@@ -201,7 +204,9 @@ async function scheduleQuota(
   delta: Parameters<typeof recordQuotaDelta>[1],
   wait = false
 ): Promise<void> {
-  const task = recordQuotaDelta(c.env.DB, delta).catch(() => {});
+  const task = recordQuotaDelta(c.env.DB, delta).catch((err) => {
+    console.error('Quota write failed:', err);
+  });
   if (wait) {
     await task;
     return;
@@ -213,10 +218,22 @@ async function scheduleQuota(
   }
 }
 
+async function noteAndFlushDownload(
+  c: { env: Env; executionCtx: { waitUntil: (p: Promise<unknown>) => void } },
+  delta: { workerRequests?: number; downloadRequests?: number; shareDownloadRequests?: number }
+): Promise<boolean> {
+  noteDownloadQuota(delta);
+  await flushDownloadQuota(c.env.DB);
+  return !isDownloadQuotaWriteFailed();
+}
+
 downloadRoutes.on(['GET', 'HEAD'], '/chunk/:ticket/:index', async (c) => {
   const reqOrigin = c.req.header('Origin');
-  await scheduleQuota(c, { workerRequests: 1, downloadRequests: 1 }, true);
+  const counted = await noteAndFlushDownload(c, { workerRequests: 1, downloadRequests: 1 });
   const ticketRaw = c.req.param('ticket');
+  if (!counted) {
+    return chunkJsonError(c.env, reqOrigin, 'QUOTA_WRITE_FAILED', '今日请求计数写入失败，下载已临时熔断', 503);
+  }
   const idx = Number(c.req.param('index'));
   if (!Number.isInteger(idx) || idx < 0) {
     return chunkJsonError(c.env, reqOrigin, 'INVALID_CHUNK_INDEX', '无效的分片索引', 400);
@@ -235,8 +252,11 @@ downloadRoutes.on(['GET', 'HEAD'], '/chunk/:ticket/:index', async (c) => {
 
   const traffic = downloadTrafficClass(ticket.st);
   if (traffic === 'share') {
-    await scheduleQuota(c, { shareDownloadRequests: 1 }, true);
-    const usage = await getTodayQuotaUsage(c.env.DB);
+    const shareCounted = await noteAndFlushDownload(c, { shareDownloadRequests: 1 });
+    if (!shareCounted) {
+      return chunkJsonError(c.env, reqOrigin, 'QUOTA_WRITE_FAILED', '今日请求计数写入失败，下载已临时熔断', 503);
+    }
+    const usage = await getEffectiveQuotaUsage(c.env.DB);
     const shareBreaker = evaluateDownloadQuotaBreaker({
       workerRequestsToday: usage.workerRequests,
       traffic: 'share',
@@ -547,8 +567,11 @@ downloadRoutes.on(['GET', 'HEAD'], '/chunk/:ticket/:index', async (c) => {
 });
 
 downloadRoutes.on(['GET', 'HEAD'], '/:fileId', async (c) => {
-  await scheduleQuota(c, { workerRequests: 1, downloadRequests: 1 }, true);
+  const counted = await noteAndFlushDownload(c, { workerRequests: 1, downloadRequests: 1 });
   const fileId = c.req.param('fileId');
+  if (!counted) {
+    return jsonError(c, 'QUOTA_WRITE_FAILED', '今日请求计数写入失败，下载已临时熔断', 503);
+  }
   const expStr = c.req.query('exp') || '';
   const dispRaw = c.req.query('disp') || 'attach';
   const shareToken = c.req.query('share') || undefined;
@@ -584,8 +607,11 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', async (c) => {
   // so a client cannot promote a share URL to owner limits by stripping it.
   const traffic: DownloadTrafficClass = downloadTrafficClass(shareToken);
   if (traffic === 'share') {
-    await scheduleQuota(c, { shareDownloadRequests: 1 }, true);
-    const usage = await getTodayQuotaUsage(c.env.DB);
+    const shareCounted = await noteAndFlushDownload(c, { shareDownloadRequests: 1 });
+    if (!shareCounted) {
+      return jsonError(c, 'QUOTA_WRITE_FAILED', '今日请求计数写入失败，下载已临时熔断', 503);
+    }
+    const usage = await getEffectiveQuotaUsage(c.env.DB);
     const shareBreaker = evaluateDownloadQuotaBreaker({
       workerRequestsToday: usage.workerRequests,
       traffic: 'share',
@@ -704,7 +730,7 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', async (c) => {
       : { start: 0, end: Math.max(0, file.size - 1) };
 
   const publicCacheEnabled = isPublicUnprotectedShare
-    ? await getSetting<boolean>(c.env.DB, 'public_share_cache_enabled', false)
+    ? await getSetting<boolean>(c.env.DB, 'public_share_cache_enabled', false).catch(() => false)
     : false;
   const cacheControl =
     publicCacheEnabled && isPublicUnprotectedShare && file.size <= PUBLIC_SHARE_CACHE_MAX_BYTES

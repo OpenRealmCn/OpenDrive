@@ -10,7 +10,11 @@ import {
   downloadTrafficClass,
 } from '../src/middleware/rateLimit';
 import { signChunkTicket } from '../src/utils/downloadPlan';
-import { clearShareDownloadMaxConcurrentCache } from '../src/utils/quota';
+import {
+  clearShareDownloadMaxConcurrentCache,
+  flushDownloadQuota,
+  resetDownloadQuotaBatchForTests,
+} from '../src/utils/quota';
 import type { Env } from '../src/env';
 
 const SECRET = 'test-download-secret-key-32-bytes!!';
@@ -41,6 +45,7 @@ function createDownloadEnv(opts?: {
   workerRequestsToday?: number;
 }) {
   clearShareDownloadMaxConcurrentCache();
+  resetDownloadQuotaBatchForTests();
   const quotaState = {
     workerRequests: opts?.workerRequestsToday ?? 1,
     downloadRequests: 0,
@@ -370,14 +375,15 @@ describe('Owner vs share download limits', () => {
     const range = await workerEntry.fetch(downloadReq(url, ip), env);
     expect(range.status).toBe(206);
     await range.arrayBuffer();
+    await flushDownloadQuota(env.DB, true);
     expect(env.quotaState.workerRequests).toBe(3);
     expect(env.quotaState.downloadRequests).toBe(2);
     expect(env.quotaState.shareDownloadRequests).toBe(0);
   });
 
-  it('pauses share downloads at 60000 total requests while owner downloads continue', async () => {
-    const shareEnv = createDownloadEnv({ workerRequestsToday: 60_000 });
-    const ownerEnv = createDownloadEnv({ workerRequestsToday: 60_000 });
+  it('pauses share downloads at 50000 total requests while owner downloads continue', async () => {
+    const shareEnv = createDownloadEnv({ workerRequestsToday: 50_000 });
+    const ownerEnv = createDownloadEnv({ workerRequestsToday: 50_000 });
     const share = await workerEntry.fetch(downloadReq(await shareUrl(), '203.0.113.29'), shareEnv);
     expect(share.status).toBe(503);
     const shareBody = (await share.json()) as { error?: { code?: string } };
@@ -386,5 +392,52 @@ describe('Owner vs share download limits', () => {
     const owner = await workerEntry.fetch(downloadReq(await ownerUrl(), '203.0.113.30'), ownerEnv);
     expect(owner.status).toBe(206);
     await owner.arrayBuffer();
+  });
+
+  it('batches download quota writes and flushes them in one UPSERT', async () => {
+    const env = createDownloadEnv({ workerRequestsToday: 10 });
+    const url = await ownerUrl();
+    for (let i = 0; i < 3; i++) {
+      const res = await workerEntry.fetch(downloadReq(url, '203.0.113.31', { method: 'HEAD' }), env);
+      expect(res.status).toBe(206);
+    }
+    expect(env.quotaState.workerRequests).toBe(10);
+    expect(env.quotaState.downloadRequests).toBe(0);
+    await flushDownloadQuota(env.DB, true);
+    expect(env.quotaState.workerRequests).toBe(13);
+    expect(env.quotaState.downloadRequests).toBe(3);
+  });
+
+  it('fails closed for share downloads when the quota flush write fails', async () => {
+    const env = createDownloadEnv();
+    const url = await shareUrl();
+    const first = await workerEntry.fetch(downloadReq(url, '203.0.113.32'), env);
+    expect(first.status).toBe(206);
+    await first.arrayBuffer();
+
+    const original = env.DB.prepare.bind(env.DB);
+    env.DB.prepare = ((sql: string) => {
+      const stmt = original(sql);
+      if (sql.includes('INSERT INTO quota_daily')) {
+        return {
+          bind() {
+            return this;
+          },
+          async run() {
+            throw new Error('D1 write failed');
+          },
+          async first() {
+            return null;
+          },
+        };
+      }
+      return stmt;
+    }) as typeof env.DB.prepare;
+
+    expect(await flushDownloadQuota(env.DB, true)).toBe(false);
+    const res = await workerEntry.fetch(downloadReq(url, '203.0.113.32'), env);
+    expect(res.status).toBe(503);
+    const body = (await res.json()) as { error?: { code?: string } };
+    expect(body.error?.code).toBe('QUOTA_WRITE_FAILED');
   });
 });
