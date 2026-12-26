@@ -953,7 +953,7 @@ export function AdminQuota({ initialTab = 'overview', onNavigate, onLoggedOut }:
                             )
                           }
                           slotProps={{ htmlInput: { min: 1, max: 128, step: 1 } }}
-                          helperText="分享访客单 IP 默认最多 32 路并发（可调 1–128）。每分钟请求上限按该并发数 × 240 自动计算。站长本人下载固定 128 路、每分钟 4800 次。"
+                          helperText="分享访客单 IP 默认最多 32 路并发（可调 1–128 的整数）。每分钟请求上限按该并发数 × 240 自动计算。站长本人下载固定 128 路、每分钟 4800 次。每日计数包含全部 /d/ GET、Range、HEAD：分享下载在总量 60,000 次时先停，站长下载保留到 95,000 次。"
                           sx={{ maxWidth: 420 }}
                         />
                       </Stack>

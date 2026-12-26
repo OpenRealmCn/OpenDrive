@@ -187,7 +187,7 @@ export function AdminSecurityPanel({ onNotify }: Props) {
       {error && <Alert severity="error">{error}</Alert>}
 
       <Alert severity="info" variant="outlined">
-        下载限流按服务端签名区分：站长本人下载单 IP 最多 128 路并发、每分钟 4800 次请求；分享访客默认单 IP 最多 32 路并发（可在「存储与分流策略」调整为 1–128），每分钟请求上限为并发数 × 240。/d/ Range 请求不计入每日 85000 次 Worker 硬上限，避免站长多线程下载把全站下载熔断。
+        下载限流按服务端签名区分：站长本人下载单 IP 最多 128 路并发、每分钟 4800 次请求；分享访客默认单 IP 最多 32 路并发（可在「存储与分流策略」调整为 1–128），每分钟请求上限为并发数 × 240。每一次 /d/ 与 /d/chunk 的 GET、Range、HEAD 都计入每日 Worker 请求。总量达到 60,000 次时先暂停分享下载；公开 API 在 85,000 次熔断；站长已签名下载保留到 95,000 次；登录与健康检查不熔断。以上阈值均低于 Cloudflare 免费版每天 100,000 次。
       </Alert>
 
       {/* TOTP 2FA Section */}

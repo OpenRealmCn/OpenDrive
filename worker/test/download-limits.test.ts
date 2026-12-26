@@ -10,6 +10,7 @@ import {
   downloadTrafficClass,
 } from '../src/middleware/rateLimit';
 import { signChunkTicket } from '../src/utils/downloadPlan';
+import { clearShareDownloadMaxConcurrentCache } from '../src/utils/quota';
 import type { Env } from '../src/env';
 
 const SECRET = 'test-download-secret-key-32-bytes!!';
@@ -34,7 +35,17 @@ function bytesBody(length: number): ReadableStream<Uint8Array> {
   });
 }
 
-function createDownloadEnv(opts?: { hang?: boolean; shareMaxConcurrent?: number }) {
+function createDownloadEnv(opts?: {
+  hang?: boolean;
+  shareMaxConcurrent?: number;
+  workerRequestsToday?: number;
+}) {
+  clearShareDownloadMaxConcurrentCache();
+  const quotaState = {
+    workerRequests: opts?.workerRequestsToday ?? 1,
+    downloadRequests: 0,
+    shareDownloadRequests: 0,
+  };
   const file = {
     id: FILE_ID,
     folder_id: null,
@@ -67,7 +78,11 @@ function createDownloadEnv(opts?: { hang?: boolean; shareMaxConcurrent?: number 
         },
         async first<T>() {
           if (sql.includes('FROM quota_daily WHERE date_utc =')) {
-            return { worker_requests: 1 } as T;
+            return {
+              worker_requests: quotaState.workerRequests,
+              download_requests: quotaState.downloadRequests,
+              share_download_requests: quotaState.shareDownloadRequests,
+            } as T;
           }
           if (sql.includes('FROM quota_daily') && sql.includes('LIKE')) {
             return {
@@ -98,6 +113,11 @@ function createDownloadEnv(opts?: { hang?: boolean; shareMaxConcurrent?: number 
           return { results: [] as T[] };
         },
         async run() {
+          if (sql.includes('INSERT INTO quota_daily')) {
+            quotaState.workerRequests += Number(args[1] ?? 0);
+            quotaState.downloadRequests += Number(args[6] ?? 0);
+            quotaState.shareDownloadRequests += Number(args[7] ?? 0);
+          }
           return { meta: { changes: 1 } };
         },
       };
@@ -125,7 +145,7 @@ function createDownloadEnv(opts?: { hang?: boolean; shareMaxConcurrent?: number 
     },
   } as unknown as Env;
 
-  return env;
+  return Object.assign(env, { quotaState });
 }
 
 async function ownerUrl(): Promise<string> {
@@ -339,5 +359,32 @@ describe('Owner vs share download limits', () => {
     expect(conc.acquire('ip-slot')).toBeNull();
     conc.release('ip-slot', first!);
     expect(conc.acquire('ip-slot')).toEqual(expect.any(Number));
+  });
+
+  it('counts owner Range and HEAD requests toward daily worker and download usage', async () => {
+    const env = createDownloadEnv();
+    const url = await ownerUrl();
+    const ip = '203.0.113.28';
+    const head = await workerEntry.fetch(downloadReq(url, ip, { method: 'HEAD' }), env);
+    expect(head.status).toBe(206);
+    const range = await workerEntry.fetch(downloadReq(url, ip), env);
+    expect(range.status).toBe(206);
+    await range.arrayBuffer();
+    expect(env.quotaState.workerRequests).toBe(3);
+    expect(env.quotaState.downloadRequests).toBe(2);
+    expect(env.quotaState.shareDownloadRequests).toBe(0);
+  });
+
+  it('pauses share downloads at 60000 total requests while owner downloads continue', async () => {
+    const shareEnv = createDownloadEnv({ workerRequestsToday: 60_000 });
+    const ownerEnv = createDownloadEnv({ workerRequestsToday: 60_000 });
+    const share = await workerEntry.fetch(downloadReq(await shareUrl(), '203.0.113.29'), shareEnv);
+    expect(share.status).toBe(503);
+    const shareBody = (await share.json()) as { error?: { code?: string } };
+    expect(shareBody.error?.code).toBe('SHARE_DOWNLOAD_QUOTA_EXCEEDED');
+
+    const owner = await workerEntry.fetch(downloadReq(await ownerUrl(), '203.0.113.30'), ownerEnv);
+    expect(owner.status).toBe(206);
+    await owner.arrayBuffer();
   });
 });

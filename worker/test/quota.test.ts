@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { decideUploadDriver, StorageQuotaError } from '../src/drivers/router';
-import { evaluateQuotaCircuitBreaker } from '../src/middleware/quotaGuard';
+import { evaluateDownloadQuotaBreaker, evaluateQuotaCircuitBreaker } from '../src/middleware/quotaGuard';
 import { ConcurrencyLimiter, TokenBucketLimiter } from '../src/middleware/rateLimit';
 import { filterAvailableEndpoints } from '../src/utils/quota';
 
@@ -89,6 +89,28 @@ describe('CDN 80% auto-downgrade & Worker circuit breaker', () => {
       'dl-cf',
     ]);
     expect(filterAvailableEndpoints(endpoints, 8_000_000_000).map((e) => e.id)).toEqual(['dl-cf']);
+  });
+
+  it('trips share downloads at 60k while reserving owner downloads until 95k', () => {
+    const share = evaluateDownloadQuotaBreaker({
+      workerRequestsToday: 60_000,
+      traffic: 'share',
+    });
+    expect(share.block).toBe(true);
+    expect(share.code).toBe('SHARE_DOWNLOAD_QUOTA_EXCEEDED');
+
+    const owner = evaluateDownloadQuotaBreaker({
+      workerRequestsToday: 60_000,
+      traffic: 'owner',
+    });
+    expect(owner.block).toBe(false);
+
+    const ownerHard = evaluateDownloadQuotaBreaker({
+      workerRequestsToday: 95_000,
+      traffic: 'owner',
+    });
+    expect(ownerHard.block).toBe(true);
+    expect(ownerHard.code).toBe('WORKER_QUOTA_EXCEEDED');
   });
 
   it('blocks public requests at 85k Worker daily hard limit while allowing admin', () => {
@@ -201,12 +223,38 @@ describe('share download concurrency setting', () => {
       },
     } as unknown as D1Database;
 
+    const { clearShareDownloadMaxConcurrentCache } = await import('../src/utils/quota');
+    clearShareDownloadMaxConcurrentCache();
     expect(await getShareDownloadMaxConcurrent(db)).toBe(32);
     settings.set('share_download_max_concurrent', JSON.stringify(8));
+    clearShareDownloadMaxConcurrentCache();
     expect(await getShareDownloadMaxConcurrent(db)).toBe(8);
     settings.set('share_download_max_concurrent', JSON.stringify(999));
-    expect(await getShareDownloadMaxConcurrent(db)).toBe(128);
+    clearShareDownloadMaxConcurrentCache();
+    expect(await getShareDownloadMaxConcurrent(db)).toBe(32);
     settings.set('share_download_max_concurrent', JSON.stringify(0));
-    expect(await getShareDownloadMaxConcurrent(db)).toBe(1);
+    clearShareDownloadMaxConcurrentCache();
+    expect(await getShareDownloadMaxConcurrent(db)).toBe(32);
+    settings.set('share_download_max_concurrent', JSON.stringify(null));
+    clearShareDownloadMaxConcurrentCache();
+    expect(await getShareDownloadMaxConcurrent(db)).toBe(32);
+  });
+
+  it('falls back to 32 when the settings read throws', async () => {
+    const db = {
+      prepare() {
+        return {
+          bind() {
+            return this;
+          },
+          async first() {
+            throw new Error('D1 unavailable');
+          },
+        };
+      },
+    } as unknown as D1Database;
+    const { clearShareDownloadMaxConcurrentCache } = await import('../src/utils/quota');
+    clearShareDownloadMaxConcurrentCache();
+    expect(await getShareDownloadMaxConcurrent(db)).toBe(32);
   });
 });

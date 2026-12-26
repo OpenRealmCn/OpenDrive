@@ -29,8 +29,12 @@ import {
   getMonthlyQuota,
   getSetting,
   getShareDownloadMaxConcurrent,
+  getTodayQuotaUsage,
   recordQuotaDelta,
 } from '../utils/quota';
+import {
+  evaluateDownloadQuotaBreaker,
+} from '../middleware/quotaGuard';
 import {
   buildContentDisposition,
   jsonError,
@@ -192,8 +196,26 @@ downloadRoutes.options('/chunk/:ticket/:index', (c) => {
  * - Signed ticket class (owner vs share) rate limit + per-IP concurrency + bounded per-plan request cap
  * - Explicit CORS headers for cross-origin SW fetches
  */
+async function scheduleQuota(
+  c: { env: Env; executionCtx: { waitUntil: (p: Promise<unknown>) => void } },
+  delta: Parameters<typeof recordQuotaDelta>[1],
+  wait = false
+): Promise<void> {
+  const task = recordQuotaDelta(c.env.DB, delta).catch(() => {});
+  if (wait) {
+    await task;
+    return;
+  }
+  try {
+    c.executionCtx.waitUntil(task);
+  } catch {
+    await task;
+  }
+}
+
 downloadRoutes.on(['GET', 'HEAD'], '/chunk/:ticket/:index', async (c) => {
   const reqOrigin = c.req.header('Origin');
+  await scheduleQuota(c, { workerRequests: 1, downloadRequests: 1 }, true);
   const ticketRaw = c.req.param('ticket');
   const idx = Number(c.req.param('index'));
   if (!Number.isInteger(idx) || idx < 0) {
@@ -212,6 +234,23 @@ downloadRoutes.on(['GET', 'HEAD'], '/chunk/:ticket/:index', async (c) => {
   }
 
   const traffic = downloadTrafficClass(ticket.st);
+  if (traffic === 'share') {
+    await scheduleQuota(c, { shareDownloadRequests: 1 }, true);
+    const usage = await getTodayQuotaUsage(c.env.DB);
+    const shareBreaker = evaluateDownloadQuotaBreaker({
+      workerRequestsToday: usage.workerRequests,
+      traffic: 'share',
+    });
+    if (shareBreaker.block) {
+      return chunkJsonError(
+        c.env,
+        reqOrigin,
+        shareBreaker.code ?? 'SHARE_DOWNLOAD_QUOTA_EXCEEDED',
+        shareBreaker.message ?? '今日公开分享下载额度已用尽',
+        503
+      );
+    }
+  }
   const shareMaxConcurrent =
     traffic === 'share' ? await getShareDownloadMaxConcurrent(c.env.DB) : 32;
   const ticketLimit = consumeDownloadRateLimit(traffic, clientIp, Date.now(), shareMaxConcurrent);
@@ -463,9 +502,9 @@ downloadRoutes.on(['GET', 'HEAD'], '/chunk/:ticket/:index', async (c) => {
     }
     applyChunkCors(headers, c.env, reqOrigin);
 
-    await recordQuotaDelta(c.env.DB, {
+    scheduleQuota(c, {
       r2ClassB: driver.type === 'r2' ? 1 : 0,
-    }).catch(() => {});
+    });
 
     const chunkExpected = reqEnd - reqStart + 1;
     const nativeChunk = pipeToFixedLength(stream, chunkExpected, releaseSlot, (promise) => {
@@ -508,6 +547,7 @@ downloadRoutes.on(['GET', 'HEAD'], '/chunk/:ticket/:index', async (c) => {
 });
 
 downloadRoutes.on(['GET', 'HEAD'], '/:fileId', async (c) => {
+  await scheduleQuota(c, { workerRequests: 1, downloadRequests: 1 }, true);
   const fileId = c.req.param('fileId');
   const expStr = c.req.query('exp') || '';
   const dispRaw = c.req.query('disp') || 'attach';
@@ -543,6 +583,22 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', async (c) => {
   // Classify only after HMAC verification: `share` is bound into the signature,
   // so a client cannot promote a share URL to owner limits by stripping it.
   const traffic: DownloadTrafficClass = downloadTrafficClass(shareToken);
+  if (traffic === 'share') {
+    await scheduleQuota(c, { shareDownloadRequests: 1 }, true);
+    const usage = await getTodayQuotaUsage(c.env.DB);
+    const shareBreaker = evaluateDownloadQuotaBreaker({
+      workerRequestsToday: usage.workerRequests,
+      traffic: 'share',
+    });
+    if (shareBreaker.block) {
+      return jsonError(
+        c,
+        shareBreaker.code ?? 'SHARE_DOWNLOAD_QUOTA_EXCEEDED',
+        shareBreaker.message ?? '今日公开分享下载额度已用尽',
+        503
+      );
+    }
+  }
   const shareMaxConcurrent =
     traffic === 'share' ? await getShareDownloadMaxConcurrent(c.env.DB) : 32;
   const signedLimit = consumeDownloadRateLimit(traffic, ip, Date.now(), shareMaxConcurrent);
@@ -672,8 +728,6 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', async (c) => {
   }
 
   // HEAD request: return metadata headers without opening upstream stream.
-  // /d/ Range and HEAD traffic is kept off the daily worker_requests hard-cap
-  // counter so owner IDM use cannot pause every download for the rest of the day.
   if (c.req.method === 'HEAD') {
     const length = file.size === 0 ? 0 : requestedRange.end - requestedRange.start + 1;
     baseHeaders.set('Content-Length', String(length));
@@ -762,15 +816,10 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', async (c) => {
     const endpoints = await getConfiguredEndpoints(c.env);
     const isCdnHost = isCdnEndpointRequest(endpoints, epParam, c.req.url);
 
-    const quotaTask = recordQuotaDelta(c.env.DB, {
+    scheduleQuota(c, {
       r2ClassB: file.driver === 'r2' ? 1 : 0,
       cdnEgressBytes: isCdnHost ? contentLength : 0,
-    }).catch(() => {});
-    try {
-      c.executionCtx.waitUntil(quotaTask);
-    } catch {
-      await quotaTask;
-    }
+    });
 
     const nativeBody = pipeToFixedLength(stream, contentLength, () => {
       releaseDownloadSlot(traffic, ip, slotId);
