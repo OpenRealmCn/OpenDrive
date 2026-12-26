@@ -34,7 +34,7 @@ function bytesBody(length: number): ReadableStream<Uint8Array> {
   });
 }
 
-function createDownloadEnv(opts?: { hang?: boolean }) {
+function createDownloadEnv(opts?: { hang?: boolean; shareMaxConcurrent?: number }) {
   const file = {
     id: FILE_ID,
     folder_id: null,
@@ -78,6 +78,9 @@ function createDownloadEnv(opts?: { hang?: boolean }) {
             } as T;
           }
           if (sql.includes('FROM settings WHERE key =')) {
+            if (String(args[0]) === 'share_download_max_concurrent' && opts?.shareMaxConcurrent != null) {
+              return { value: JSON.stringify(opts.shareMaxConcurrent) } as T;
+            }
             return null as T;
           }
           if (sql.includes('FROM files WHERE id =')) {
@@ -175,6 +178,7 @@ describe('Owner vs share download limits', () => {
     for (let i = 0; i < 64; i++) {
       expect(consumeDownloadRateLimit('owner', ip, now).allowed).toBe(true);
     }
+    expect(OWNER_DOWNLOAD_RATE_PER_MIN).toBe(4800);
     expect(OWNER_DOWNLOAD_RATE_PER_MIN).toBeGreaterThanOrEqual(64);
   });
 
@@ -304,5 +308,36 @@ describe('Owner vs share download limits', () => {
     } finally {
       await releaseHeld(held);
     }
+  });
+
+  it('honors the admin share concurrency setting at request time', async () => {
+    const env = createDownloadEnv({ hang: true, shareMaxConcurrent: 8 });
+    const url = await shareUrl();
+    const ip = '203.0.113.27';
+    const held = await holdSlots(url, ip, 8, env);
+    try {
+      expect(held.every((res) => res.status === 206)).toBe(true);
+      const blocked = await workerEntry.fetch(downloadReq(url, ip), env);
+      expect(blocked.status).toBe(429);
+      const body = (await blocked.json()) as { error?: { code?: string } };
+      expect(body.error?.code).toBe('TOO_MANY_CONCURRENT_DOWNLOADS');
+    } finally {
+      await releaseHeld(held);
+    }
+  });
+
+  it('releases the finishing request slot rather than the oldest slot for the IP', async () => {
+    const { ConcurrencyLimiter } = await import('../src/middleware/rateLimit');
+    const conc = new ConcurrencyLimiter(2, 180_000);
+    const first = conc.acquire('ip-slot');
+    const second = conc.acquire('ip-slot');
+    expect(first).toEqual(expect.any(Number));
+    expect(second).toEqual(expect.any(Number));
+    conc.release('ip-slot', second!);
+    const third = conc.acquire('ip-slot');
+    expect(third).toEqual(expect.any(Number));
+    expect(conc.acquire('ip-slot')).toBeNull();
+    conc.release('ip-slot', first!);
+    expect(conc.acquire('ip-slot')).toEqual(expect.any(Number));
   });
 });

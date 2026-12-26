@@ -105,6 +105,15 @@ export async function getSiteConfig(db: D1Database): Promise<SiteConfig> {
   return sanitizeSiteConfig(stored, DEFAULT_SITE_CONFIG);
 }
 
+export const SHARE_DOWNLOAD_CONCURRENCY_SETTING_KEY = 'share_download_max_concurrent';
+
+export async function getShareDownloadMaxConcurrent(db: D1Database): Promise<number> {
+  const stored = await getSetting<unknown>(db, SHARE_DOWNLOAD_CONCURRENCY_SETTING_KEY, 32);
+  const n = typeof stored === 'number' ? stored : Number(stored);
+  if (!Number.isFinite(n)) return 32;
+  return Math.max(1, Math.min(128, Math.round(n)));
+}
+
 function clampInt(val: unknown, min: number, max: number, fallback: number): number {
   if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
   return Math.max(min, Math.min(max, Math.round(val)));
@@ -440,6 +449,7 @@ export async function buildQuotaStatus(env: Env, now = new Date()): Promise<Quot
     publicShareCache,
     siteConfig,
     uploadConfig,
+    shareDownloadMaxConcurrent,
     telegramStats,
     r2RoutingLimits,
   ] = await Promise.all([
@@ -454,6 +464,7 @@ export async function buildQuotaStatus(env: Env, now = new Date()): Promise<Quot
     getSetting<boolean>(env.DB, 'public_share_cache_enabled', false),
     getSiteConfig(env.DB),
     getUploadConfig(env.DB),
+    getShareDownloadMaxConcurrent(env.DB),
     getTelegramStorageStats(env),
     getEffectiveR2Limits(env),
   ]);
@@ -516,6 +527,7 @@ export async function buildQuotaStatus(env: Env, now = new Date()): Promise<Quot
     telegramUploadsMonth: monthly.tgUploads,
     siteConfig,
     uploadConfig,
+    shareDownloadMaxConcurrent,
     telegramStats,
     r2RoutingLimits,
     dedupStats,

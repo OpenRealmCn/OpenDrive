@@ -187,7 +187,7 @@ export function AdminSecurityPanel({ onNotify }: Props) {
       {error && <Alert severity="error">{error}</Alert>}
 
       <Alert severity="info" variant="outlined">
-        下载限流按服务端签名区分：站长本人下载单 IP 最多 128 路并发、每分钟 30000 次请求；分享访客默认单 IP 最多 32 路并发、每分钟 7680 次请求。多线程下载器在上述并发上限内不会被每分钟请求数误伤。
+        下载限流按服务端签名区分：站长本人下载单 IP 最多 128 路并发、每分钟 4800 次请求；分享访客默认单 IP 最多 32 路并发（可在「存储与分流策略」调整为 1–128），每分钟请求上限为并发数 × 240。/d/ Range 请求不计入每日 85000 次 Worker 硬上限，避免站长多线程下载把全站下载熔断。
       </Alert>
 
       {/* TOTP 2FA Section */}

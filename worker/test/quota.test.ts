@@ -125,17 +125,21 @@ describe('CDN 80% auto-downgrade & Worker circuit breaker', () => {
     expect(bucket.consume('ip1', 1000).allowed).toBe(true);
 
     const conc = new ConcurrencyLimiter(4);
-    expect(conc.acquire('ip1')).toBe(true);
-    expect(conc.acquire('ip1')).toBe(true);
-    expect(conc.acquire('ip1')).toBe(true);
-    expect(conc.acquire('ip1')).toBe(true);
-    expect(conc.acquire('ip1')).toBe(false);
-    conc.release('ip1');
-    expect(conc.acquire('ip1')).toBe(true);
+    const s1 = conc.acquire('ip1');
+    const s2 = conc.acquire('ip1');
+    const s3 = conc.acquire('ip1');
+    const s4 = conc.acquire('ip1');
+    expect(s1).toEqual(expect.any(Number));
+    expect(s2).toEqual(expect.any(Number));
+    expect(s3).toEqual(expect.any(Number));
+    expect(s4).toEqual(expect.any(Number));
+    expect(conc.acquire('ip1')).toBeNull();
+    conc.release('ip1', s2!);
+    expect(conc.acquire('ip1')).toEqual(expect.any(Number));
   });
 });
 
-import { sanitizeUploadConfig } from '../src/utils/quota';
+import { getShareDownloadMaxConcurrent, sanitizeUploadConfig } from '../src/utils/quota';
 import { DEFAULT_UPLOAD_CONFIG } from '@shared/types';
 
 describe('sanitizeUploadConfig validation & clamping', () => {
@@ -174,5 +178,35 @@ describe('sanitizeUploadConfig validation & clamping', () => {
     expect(res.maxRetries).toBe(7);
     expect(res.stallTimeoutSec).toBe(90);
     expect(res.autoDowngradeOn429).toBe(true);
+  });
+});
+
+describe('share download concurrency setting', () => {
+  it('defaults to 32 and clamps stored values to 1-128', async () => {
+    const settings = new Map<string, string>();
+    const db = {
+      prepare() {
+        let key = '';
+        const stmt = {
+          bind(value: string) {
+            key = value;
+            return stmt;
+          },
+          async first<T>() {
+            const val = settings.get(key);
+            return (val !== undefined ? { value: val } : null) as T;
+          },
+        };
+        return stmt;
+      },
+    } as unknown as D1Database;
+
+    expect(await getShareDownloadMaxConcurrent(db)).toBe(32);
+    settings.set('share_download_max_concurrent', JSON.stringify(8));
+    expect(await getShareDownloadMaxConcurrent(db)).toBe(8);
+    settings.set('share_download_max_concurrent', JSON.stringify(999));
+    expect(await getShareDownloadMaxConcurrent(db)).toBe(128);
+    settings.set('share_download_max_concurrent', JSON.stringify(0));
+    expect(await getShareDownloadMaxConcurrent(db)).toBe(1);
   });
 });

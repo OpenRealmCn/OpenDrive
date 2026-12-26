@@ -511,6 +511,7 @@ export interface QuotaStatus {
   telegramUploadsMonth: number;
   siteConfig?: SiteConfig;
   uploadConfig?: UploadConfig;
+  shareDownloadMaxConcurrent?: number;
   telegramStats?: TelegramStorageStats;
   r2RoutingLimits?: R2RoutingLimits;
   dedupStats?: DedupStats;
@@ -523,6 +524,7 @@ export interface AdminSettingsPayload {
   publicShareCacheEnabled?: boolean;
   siteConfig?: Partial<SiteConfig>;
   uploadConfig?: Partial<UploadConfig>;
+  shareDownloadMaxConcurrent?: number;
   r2SoftLimitBytes?: number;
   r2HardLimitBytes?: number;
 }

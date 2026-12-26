@@ -97,7 +97,7 @@ describe('Review fix 1: /d/:fileId quota circuit breaker & HEAD accounting', () 
     expect(body.error?.code).toBe('WORKER_QUOTA_EXCEEDED');
   });
 
-  it('counts HEAD /d/:fileId into worker_requests', async () => {
+  it('does not count HEAD /d/:fileId into the daily worker_requests hard-cap', async () => {
     const { db, quotaState } = createMockD1({
       workerRequestsToday: 10,
       files: {
@@ -127,7 +127,7 @@ describe('Review fix 1: /d/:fileId quota circuit breaker & HEAD accounting', () 
     );
     const res = await workerEntry.fetch(req, env);
     expect(res.status).toBe(200);
-    expect(quotaState.workerRequests).toBe(11);
+    expect(quotaState.workerRequests).toBe(10);
   });
 });
 

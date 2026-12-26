@@ -158,6 +158,7 @@ export function AdminQuota({ initialTab = 'overview', onNavigate, onLoggedOut }:
   const [r2Mode, setR2Mode] = useState<R2DownloadMode>('presigned');
   const [readOnly, setReadOnly] = useState(false);
   const [shareCache, setShareCache] = useState(false);
+  const [shareDownloadMaxConcurrent, setShareDownloadMaxConcurrent] = useState(32);
   const [softGiB, setSoftGiB] = useState(8.5);
   const [hardGiB, setHardGiB] = useState(9.5);
   const [maxSoftGiB, setMaxSoftGiB] = useState(9.2);
@@ -195,6 +196,9 @@ export function AdminQuota({ initialTab = 'overview', onNavigate, onLoggedOut }:
     setR2Mode(q.r2DownloadMode);
     setReadOnly(q.readOnlyCircuitBreaker);
     setShareCache(q.publicShareCacheEnabled);
+    setShareDownloadMaxConcurrent(
+      typeof q.shareDownloadMaxConcurrent === 'number' ? q.shareDownloadMaxConcurrent : 32
+    );
     setEndpoints(q.endpoints);
     if (q.r2RoutingLimits) {
       setSoftGiB(Math.round((q.r2RoutingLimits.softLimitBytes / GIB) * 10) / 10);
@@ -262,6 +266,7 @@ export function AdminQuota({ initialTab = 'overview', onNavigate, onLoggedOut }:
         r2DownloadMode: r2Mode,
         readOnlyCircuitBreaker: readOnly,
         publicShareCacheEnabled: shareCache,
+        shareDownloadMaxConcurrent,
         r2SoftLimitBytes: softBytes,
         r2HardLimitBytes: hardBytes,
         siteConfig: {
@@ -936,6 +941,20 @@ export function AdminQuota({ initialTab = 'overview', onNavigate, onLoggedOut }:
                             />
                           }
                           label="并发分片下载加速（默认关闭；关闭时下载一律交给浏览器下载管理器。开启后仅桌面浏览器可选用，手机端仍使用浏览器原生下载）"
+                        />
+                        <TextField
+                          label="分享下载并发上限"
+                          type="number"
+                          size="small"
+                          value={shareDownloadMaxConcurrent}
+                          onChange={(e) =>
+                            setShareDownloadMaxConcurrent(
+                              Math.max(1, Math.min(128, Number(e.target.value) || 1))
+                            )
+                          }
+                          slotProps={{ htmlInput: { min: 1, max: 128, step: 1 } }}
+                          helperText="分享访客单 IP 默认最多 32 路并发（可调 1–128）。每分钟请求上限按该并发数 × 240 自动计算。站长本人下载固定 128 路、每分钟 4800 次。"
+                          sx={{ maxWidth: 420 }}
                         />
                       </Stack>
 

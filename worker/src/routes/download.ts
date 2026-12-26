@@ -28,6 +28,7 @@ import {
   getConfiguredEndpoints,
   getMonthlyQuota,
   getSetting,
+  getShareDownloadMaxConcurrent,
   recordQuotaDelta,
 } from '../utils/quota';
 import {
@@ -211,7 +212,9 @@ downloadRoutes.on(['GET', 'HEAD'], '/chunk/:ticket/:index', async (c) => {
   }
 
   const traffic = downloadTrafficClass(ticket.st);
-  const ticketLimit = consumeDownloadRateLimit(traffic, clientIp);
+  const shareMaxConcurrent =
+    traffic === 'share' ? await getShareDownloadMaxConcurrent(c.env.DB) : 32;
+  const ticketLimit = consumeDownloadRateLimit(traffic, clientIp, Date.now(), shareMaxConcurrent);
   if (!ticketLimit.allowed) {
     c.header('Retry-After', String(ticketLimit.retryAfterSec));
     return chunkJsonError(c.env, reqOrigin, 'RATE_LIMITED', '下载请求过于频繁，请稍后再试', 429);
@@ -330,13 +333,14 @@ downloadRoutes.on(['GET', 'HEAD'], '/chunk/:ticket/:index', async (c) => {
   }
 
   // Per-IP download concurrency limit, classified from the signed chunk ticket
-  if (!acquireDownloadSlot(traffic, clientIp)) {
+  const chunkSlotId = acquireDownloadSlot(traffic, clientIp, shareMaxConcurrent);
+  if (chunkSlotId == null) {
     c.header('Retry-After', '5');
     return chunkJsonError(
       c.env,
       reqOrigin,
       'TOO_MANY_CONCURRENT_DOWNLOADS',
-      `当前并发下载数已达上限（最多 ${downloadConcurrencyLimit(traffic)} 个），请稍后重试`,
+      `当前并发下载数已达上限（最多 ${downloadConcurrencyLimit(traffic, shareMaxConcurrent)} 个），请稍后重试`,
       429
     );
   }
@@ -345,7 +349,7 @@ downloadRoutes.on(['GET', 'HEAD'], '/chunk/:ticket/:index', async (c) => {
   const releaseSlot = () => {
     if (!released) {
       released = true;
-      releaseDownloadSlot(traffic, clientIp);
+      releaseDownloadSlot(traffic, clientIp, chunkSlotId);
     }
   };
 
@@ -460,7 +464,6 @@ downloadRoutes.on(['GET', 'HEAD'], '/chunk/:ticket/:index', async (c) => {
     applyChunkCors(headers, c.env, reqOrigin);
 
     await recordQuotaDelta(c.env.DB, {
-      workerRequests: 1,
       r2ClassB: driver.type === 'r2' ? 1 : 0,
     }).catch(() => {});
 
@@ -540,7 +543,9 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', async (c) => {
   // Classify only after HMAC verification: `share` is bound into the signature,
   // so a client cannot promote a share URL to owner limits by stripping it.
   const traffic: DownloadTrafficClass = downloadTrafficClass(shareToken);
-  const signedLimit = consumeDownloadRateLimit(traffic, ip);
+  const shareMaxConcurrent =
+    traffic === 'share' ? await getShareDownloadMaxConcurrent(c.env.DB) : 32;
+  const signedLimit = consumeDownloadRateLimit(traffic, ip, Date.now(), shareMaxConcurrent);
   if (!signedLimit.allowed) {
     c.header('Retry-After', String(signedLimit.retryAfterSec));
     return jsonError(c, 'RATE_LIMITED', '下载请求过于频繁，请稍后再试', 429);
@@ -663,18 +668,13 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', async (c) => {
   // 0-byte files have no stored object/chunks to stream: return an empty 200 body directly
   if (file.size === 0 && c.req.method !== 'HEAD') {
     baseHeaders.set('Content-Length', '0');
-    await recordQuotaDelta(c.env.DB, { workerRequests: 1 }).catch(() => {});
     return new Response(new Uint8Array(0), { status: 200, headers: baseHeaders });
   }
 
-  // HEAD request: return metadata headers without opening upstream stream, still count worker_requests
+  // HEAD request: return metadata headers without opening upstream stream.
+  // /d/ Range and HEAD traffic is kept off the daily worker_requests hard-cap
+  // counter so owner IDM use cannot pause every download for the rest of the day.
   if (c.req.method === 'HEAD') {
-    const headQuotaTask = recordQuotaDelta(c.env.DB, { workerRequests: 1 }).catch(() => {});
-    try {
-      c.executionCtx.waitUntil(headQuotaTask);
-    } catch {
-      await headQuotaTask;
-    }
     const length = file.size === 0 ? 0 : requestedRange.end - requestedRange.start + 1;
     baseHeaders.set('Content-Length', String(length));
     if (rangeRes.kind === 'valid') {
@@ -688,12 +688,13 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', async (c) => {
   }
 
   // Enforce per-IP concurrent download limit from the signed traffic class
-  if (!acquireDownloadSlot(traffic, ip)) {
+  const slotId = acquireDownloadSlot(traffic, ip, shareMaxConcurrent);
+  if (slotId == null) {
     c.header('Retry-After', '5');
     return jsonError(
       c,
       'TOO_MANY_CONCURRENT_DOWNLOADS',
-      `单 IP 并发下载数已达上限（最多 ${downloadConcurrencyLimit(traffic)} 个）`,
+      `单 IP 并发下载数已达上限（最多 ${downloadConcurrencyLimit(traffic, shareMaxConcurrent)} 个）`,
       429
     );
   }
@@ -762,7 +763,6 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', async (c) => {
     const isCdnHost = isCdnEndpointRequest(endpoints, epParam, c.req.url);
 
     const quotaTask = recordQuotaDelta(c.env.DB, {
-      workerRequests: 1,
       r2ClassB: file.driver === 'r2' ? 1 : 0,
       cdnEgressBytes: isCdnHost ? contentLength : 0,
     }).catch(() => {});
@@ -773,7 +773,7 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', async (c) => {
     }
 
     const nativeBody = pipeToFixedLength(stream, contentLength, () => {
-      releaseDownloadSlot(traffic, ip);
+      releaseDownloadSlot(traffic, ip, slotId);
     }, (promise) => {
       try { c.executionCtx.waitUntil(promise); } catch { /* selfhost */ }
     });
@@ -802,7 +802,7 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', async (c) => {
       },
     });
     const safeStream = withExactContentLength(wrapStreamWithRelease(resumed, () => {
-      releaseDownloadSlot(traffic, ip);
+      releaseDownloadSlot(traffic, ip, slotId);
     }), contentLength);
 
     return new Response(safeStream, {
@@ -810,7 +810,7 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', async (c) => {
       headers: baseHeaders,
     });
   } catch (err) {
-    releaseDownloadSlot(traffic, ip);
+    releaseDownloadSlot(traffic, ip, slotId);
     console.error('Download stream error:', redactSensitiveError(err));
     if (err instanceof DriverError) {
       return jsonError(c, 'DOWNLOAD_ERROR', err.message || '上游存储读取失败，请稍后重试', err.status === 504 ? 504 : 502);
