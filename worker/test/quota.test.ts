@@ -117,7 +117,7 @@ describe('CDN 80% auto-downgrade & Worker circuit breaker', () => {
     expect(admin.softWarning).toBe(true);
   });
 
-  it('enforces token bucket & per-IP concurrency <= 4', () => {
+  it('enforces token bucket and concurrency limiter caps', () => {
     const bucket = new TokenBucketLimiter(2, 1 / 1000);
     expect(bucket.consume('ip1', 0).allowed).toBe(true);
     expect(bucket.consume('ip1', 0).allowed).toBe(true);

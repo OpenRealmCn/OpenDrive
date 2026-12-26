@@ -186,6 +186,10 @@ export function AdminSecurityPanel({ onNotify }: Props) {
     <Stack spacing={3}>
       {error && <Alert severity="error">{error}</Alert>}
 
+      <Alert severity="info" variant="outlined">
+        下载限流按服务端签名区分：站长本人下载单 IP 最多 128 路并发、每分钟 30000 次请求；分享访客默认单 IP 最多 32 路并发、每分钟 7680 次请求。多线程下载器在上述并发上限内不会被每分钟请求数误伤。
+      </Alert>
+
       {/* TOTP 2FA Section */}
       <Card variant="outlined" sx={{ borderRadius: 2.5 }}>
         <CardContent>

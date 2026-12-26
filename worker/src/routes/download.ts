@@ -16,7 +16,14 @@ import type { Env } from '../env';
 import { parseIntEnv } from '../env';
 import { getClientIp } from '../middleware/auth';
 import { isFolderWithinShareRoot } from './shares';
-import { downloadConcurrency, downloadRateLimit } from '../middleware/rateLimit';
+import {
+  acquireDownloadSlot,
+  consumeDownloadRateLimit,
+  downloadConcurrencyLimit,
+  downloadTrafficClass,
+  releaseDownloadSlot,
+  type DownloadTrafficClass,
+} from '../middleware/rateLimit';
 import {
   getConfiguredEndpoints,
   getMonthlyQuota,
@@ -181,10 +188,10 @@ downloadRoutes.options('/chunk/:ticket/:index', (c) => {
  * Enforces:
  * - Short-TTL HMAC ticket bound to file, storage, exact chunk index, and byte range
  * - Live DB revalidation of file & share status (revoked/disabled/expired -> 404/410 immediately)
- * - downloadRateLimit + per-IP downloadConcurrency + bounded per-plan request cap
+ * - Signed ticket class (owner vs share) rate limit + per-IP concurrency + bounded per-plan request cap
  * - Explicit CORS headers for cross-origin SW fetches
  */
-downloadRoutes.on(['GET', 'HEAD'], '/chunk/:ticket/:index', downloadRateLimit, async (c) => {
+downloadRoutes.on(['GET', 'HEAD'], '/chunk/:ticket/:index', async (c) => {
   const reqOrigin = c.req.header('Origin');
   const ticketRaw = c.req.param('ticket');
   const idx = Number(c.req.param('index'));
@@ -192,9 +199,22 @@ downloadRoutes.on(['GET', 'HEAD'], '/chunk/:ticket/:index', downloadRateLimit, a
     return chunkJsonError(c.env, reqOrigin, 'INVALID_CHUNK_INDEX', '无效的分片索引', 400);
   }
 
+  const clientIp = getClientIp(c);
   const ticket = await verifyChunkTicket(c.env, ticketRaw);
   if (!ticket) {
+    const unsignedLimit = consumeDownloadRateLimit('unsigned', clientIp);
+    if (!unsignedLimit.allowed) {
+      c.header('Retry-After', String(unsignedLimit.retryAfterSec));
+      return chunkJsonError(c.env, reqOrigin, 'RATE_LIMITED', '下载请求过于频繁，请稍后再试', 429);
+    }
     return chunkJsonError(c.env, reqOrigin, 'EXPIRED_TICKET', '分片下载凭证无效或已过期', 403);
+  }
+
+  const traffic = downloadTrafficClass(ticket.st);
+  const ticketLimit = consumeDownloadRateLimit(traffic, clientIp);
+  if (!ticketLimit.allowed) {
+    c.header('Retry-After', String(ticketLimit.retryAfterSec));
+    return chunkJsonError(c.env, reqOrigin, 'RATE_LIMITED', '下载请求过于频繁，请稍后再试', 429);
   }
 
   // Strictly enforce bound chunk index
@@ -309,18 +329,23 @@ downloadRoutes.on(['GET', 'HEAD'], '/chunk/:ticket/:index', downloadRateLimit, a
     return chunkJsonError(c.env, reqOrigin, 'CHUNK_RANGE_MISMATCH', '分片字节范围越界', 403);
   }
 
-  // Per-IP download concurrency limit
-  const clientIp = getClientIp(c);
-  if (!downloadConcurrency.acquire(clientIp)) {
+  // Per-IP download concurrency limit, classified from the signed chunk ticket
+  if (!acquireDownloadSlot(traffic, clientIp)) {
     c.header('Retry-After', '5');
-    return chunkJsonError(c.env, reqOrigin, 'TOO_MANY_CONCURRENT_DOWNLOADS', '当前并发下载数已达上限，请稍后重试', 429);
+    return chunkJsonError(
+      c.env,
+      reqOrigin,
+      'TOO_MANY_CONCURRENT_DOWNLOADS',
+      `当前并发下载数已达上限（最多 ${downloadConcurrencyLimit(traffic)} 个），请稍后重试`,
+      429
+    );
   }
 
   let released = false;
   const releaseSlot = () => {
     if (!released) {
       released = true;
-      downloadConcurrency.release(clientIp);
+      releaseDownloadSlot(traffic, clientIp);
     }
   };
 
@@ -479,7 +504,7 @@ downloadRoutes.on(['GET', 'HEAD'], '/chunk/:ticket/:index', downloadRateLimit, a
   }
 });
 
-downloadRoutes.on(['GET', 'HEAD'], '/:fileId', downloadRateLimit, async (c) => {
+downloadRoutes.on(['GET', 'HEAD'], '/:fileId', async (c) => {
   const fileId = c.req.param('fileId');
   const expStr = c.req.query('exp') || '';
   const dispRaw = c.req.query('disp') || 'attach';
@@ -489,6 +514,7 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', downloadRateLimit, async (c) => {
 
   const exp = Number(expStr);
   const disp: DownloadDisposition = dispRaw === 'inline' ? 'inline' : 'attach';
+  const ip = getClientIp(c);
 
   if (!c.env.DOWNLOAD_SIGN_SECRET) {
     return jsonError(c, 'SERVER_MISCONFIGURED', '服务端未配置下载签名密钥', 500);
@@ -503,7 +529,21 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', downloadRateLimit, async (c) => {
     sig,
   });
   if (!sigValid) {
+    const unsignedLimit = consumeDownloadRateLimit('unsigned', ip);
+    if (!unsignedLimit.allowed) {
+      c.header('Retry-After', String(unsignedLimit.retryAfterSec));
+      return jsonError(c, 'RATE_LIMITED', '下载请求过于频繁，请稍后再试', 429);
+    }
     return jsonError(c, 'INVALID_SIGNATURE', '下载链接无效或已过期，请重新获取', 403);
+  }
+
+  // Classify only after HMAC verification: `share` is bound into the signature,
+  // so a client cannot promote a share URL to owner limits by stripping it.
+  const traffic: DownloadTrafficClass = downloadTrafficClass(shareToken);
+  const signedLimit = consumeDownloadRateLimit(traffic, ip);
+  if (!signedLimit.allowed) {
+    c.header('Retry-After', String(signedLimit.retryAfterSec));
+    return jsonError(c, 'RATE_LIMITED', '下载请求过于频繁，请稍后再试', 429);
   }
 
   const file = await c.env.DB.prepare(
@@ -647,11 +687,15 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', downloadRateLimit, async (c) => {
     return new Response(null, { status: 200, headers: baseHeaders });
   }
 
-  // Enforce per-IP concurrent download limit <= 4
-  const ip = getClientIp(c);
-  if (!downloadConcurrency.acquire(ip)) {
+  // Enforce per-IP concurrent download limit from the signed traffic class
+  if (!acquireDownloadSlot(traffic, ip)) {
     c.header('Retry-After', '5');
-    return jsonError(c, 'TOO_MANY_CONCURRENT_DOWNLOADS', '单 IP 并发下载数已达上限（最多 4 个）', 429);
+    return jsonError(
+      c,
+      'TOO_MANY_CONCURRENT_DOWNLOADS',
+      `单 IP 并发下载数已达上限（最多 ${downloadConcurrencyLimit(traffic)} 个）`,
+      429
+    );
   }
 
   try {
@@ -729,7 +773,7 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', downloadRateLimit, async (c) => {
     }
 
     const nativeBody = pipeToFixedLength(stream, contentLength, () => {
-      downloadConcurrency.release(ip);
+      releaseDownloadSlot(traffic, ip);
     }, (promise) => {
       try { c.executionCtx.waitUntil(promise); } catch { /* selfhost */ }
     });
@@ -758,7 +802,7 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', downloadRateLimit, async (c) => {
       },
     });
     const safeStream = withExactContentLength(wrapStreamWithRelease(resumed, () => {
-      downloadConcurrency.release(ip);
+      releaseDownloadSlot(traffic, ip);
     }), contentLength);
 
     return new Response(safeStream, {
@@ -766,7 +810,7 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', downloadRateLimit, async (c) => {
       headers: baseHeaders,
     });
   } catch (err) {
-    downloadConcurrency.release(ip);
+    releaseDownloadSlot(traffic, ip);
     console.error('Download stream error:', redactSensitiveError(err));
     if (err instanceof DriverError) {
       return jsonError(c, 'DOWNLOAD_ERROR', err.message || '上游存储读取失败，请稍后重试', err.status === 504 ? 504 : 502);

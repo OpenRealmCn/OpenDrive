@@ -83,10 +83,71 @@ export class ConcurrencyLimiter {
   }
 }
 
-// SPEC §5.3: API 60 req/min, Download 30 req/min, Concurrent download per IP <= 4
+// SPEC §5.3: API 60 req/min. Download concurrency and RPM are split by signed
+// traffic class so IDM-style Range clients are not throttled inside the cap:
+// owner downloads 128 concurrent / 30000 req/min, share downloads 32 / 7680.
+export const OWNER_DOWNLOAD_MAX_CONCURRENT = 128;
+export const SHARE_DOWNLOAD_MAX_CONCURRENT = 32;
+export const OWNER_DOWNLOAD_RATE_PER_MIN = 30_000;
+export const SHARE_DOWNLOAD_RATE_PER_MIN = 7_680;
+export const UNSIGNED_DOWNLOAD_RATE_PER_MIN = 60;
+
+export type DownloadTrafficClass = 'owner' | 'share';
+
 const apiLimiter = new TokenBucketLimiter(60, 60 / 60_000);
-const downloadLimiter = new TokenBucketLimiter(30, 30 / 60_000);
-export const downloadConcurrency = new ConcurrencyLimiter(4);
+const ownerDownloadLimiter = new TokenBucketLimiter(
+  OWNER_DOWNLOAD_RATE_PER_MIN,
+  OWNER_DOWNLOAD_RATE_PER_MIN / 60_000
+);
+const shareDownloadLimiter = new TokenBucketLimiter(
+  SHARE_DOWNLOAD_RATE_PER_MIN,
+  SHARE_DOWNLOAD_RATE_PER_MIN / 60_000
+);
+const unsignedDownloadLimiter = new TokenBucketLimiter(
+  UNSIGNED_DOWNLOAD_RATE_PER_MIN,
+  UNSIGNED_DOWNLOAD_RATE_PER_MIN / 60_000
+);
+
+// Long-lived Range streams can exceed the default 45s stale window; keep slots
+// occupied for the lifetime of a typical proxied download.
+const DOWNLOAD_SLOT_STALE_MS = 10 * 60_000;
+export const ownerDownloadConcurrency = new ConcurrencyLimiter(
+  OWNER_DOWNLOAD_MAX_CONCURRENT,
+  DOWNLOAD_SLOT_STALE_MS
+);
+export const shareDownloadConcurrency = new ConcurrencyLimiter(
+  SHARE_DOWNLOAD_MAX_CONCURRENT,
+  DOWNLOAD_SLOT_STALE_MS
+);
+
+export function downloadTrafficClass(shareToken: string | undefined | null): DownloadTrafficClass {
+  return shareToken ? 'share' : 'owner';
+}
+
+export function downloadConcurrencyLimit(kind: DownloadTrafficClass): number {
+  return kind === 'share' ? SHARE_DOWNLOAD_MAX_CONCURRENT : OWNER_DOWNLOAD_MAX_CONCURRENT;
+}
+
+export function consumeDownloadRateLimit(
+  kind: DownloadTrafficClass | 'unsigned',
+  ip: string,
+  nowMs = Date.now()
+): { allowed: boolean; retryAfterSec: number } {
+  if (kind === 'owner') return ownerDownloadLimiter.consume(`dl:owner:${ip}`, nowMs);
+  if (kind === 'share') return shareDownloadLimiter.consume(`dl:share:${ip}`, nowMs);
+  return unsignedDownloadLimiter.consume(`dl:unsigned:${ip}`, nowMs);
+}
+
+export function acquireDownloadSlot(kind: DownloadTrafficClass, ip: string): boolean {
+  return kind === 'share'
+    ? shareDownloadConcurrency.acquire(`share:${ip}`)
+    : ownerDownloadConcurrency.acquire(`owner:${ip}`);
+}
+
+export function releaseDownloadSlot(kind: DownloadTrafficClass, ip: string): void {
+  if (kind === 'share') shareDownloadConcurrency.release(`share:${ip}`);
+  else ownerDownloadConcurrency.release(`owner:${ip}`);
+}
 
 // Authenticated admin control-plane requests (bulk uploads issue several requests per
 // file: precheck + init + sign-parts/chunks + complete) get a much larger bucket so that
@@ -111,16 +172,6 @@ export const apiRateLimit: MiddlewareHandler<{ Bindings: Env }> = async (c, next
   if (!res.allowed) {
     c.header('Retry-After', String(res.retryAfterSec));
     return jsonError(c, 'RATE_LIMITED', '请求过于频繁，请稍后再试', 429);
-  }
-  await next();
-};
-
-export const downloadRateLimit: MiddlewareHandler<{ Bindings: Env }> = async (c, next) => {
-  const ip = getClientIp(c);
-  const res = downloadLimiter.consume(`dl:${ip}`);
-  if (!res.allowed) {
-    c.header('Retry-After', String(res.retryAfterSec));
-    return jsonError(c, 'RATE_LIMITED', '下载请求过于频繁，请稍后再试', 429);
   }
   await next();
 };
