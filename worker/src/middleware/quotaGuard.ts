@@ -5,8 +5,10 @@ import {
   flushDownloadQuota,
   getEffectiveQuotaUsage,
   getSetting,
+  hasPendingDownloadQuota,
   isDownloadQuotaWriteFailed,
   noteDownloadQuota,
+  scheduleDownloadQuotaFlush,
 } from '../utils/quota';
 import { jsonError } from '../utils/range';
 import { verifyAdminCookie } from './auth';
@@ -151,12 +153,20 @@ export const quotaGuard: MiddlewareHandler<{ Bindings: Env }> = async (c, next) 
     PUBLIC_API_DAILY_LIMIT
   );
 
-  if (isDownloadQuotaWriteFailed()) {
-    return rejectAndCount(
-      c,
-      'QUOTA_WRITE_FAILED',
-      '今日请求计数写入失败，公开访问已临时熔断'
-    );
+  if (isDownloadQuotaWriteFailed() && !isDownloadPath) {
+    let isAdmin = false;
+    try {
+      isAdmin = await verifyAdminCookie(c);
+    } catch {
+      isAdmin = false;
+    }
+    if (!isAdmin) {
+      return rejectAndCount(
+        c,
+        'QUOTA_WRITE_FAILED',
+        '今日请求计数写入失败，公开访问已临时熔断'
+      );
+    }
   }
 
   if (requestsToday >= GLOBAL_REJECT_DAILY_LIMIT) {
@@ -183,6 +193,13 @@ export const quotaGuard: MiddlewareHandler<{ Bindings: Env }> = async (c, next) 
       );
     }
     await next();
+    if (hasPendingDownloadQuota()) {
+      try {
+        scheduleDownloadQuotaFlush(c.env.DB, (promise) => c.executionCtx.waitUntil(promise));
+      } catch {
+        scheduleDownloadQuotaFlush(c.env.DB);
+      }
+    }
     return;
   }
 
@@ -214,4 +231,11 @@ export const quotaGuard: MiddlewareHandler<{ Bindings: Env }> = async (c, next) 
   }
 
   await next();
+  if (hasPendingDownloadQuota()) {
+    try {
+      scheduleDownloadQuotaFlush(c.env.DB, (promise) => c.executionCtx.waitUntil(promise));
+    } catch {
+      scheduleDownloadQuotaFlush(c.env.DB);
+    }
+  }
 };

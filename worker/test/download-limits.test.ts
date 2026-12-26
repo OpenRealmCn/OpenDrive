@@ -408,6 +408,19 @@ describe('Owner vs share download limits', () => {
     expect(env.quotaState.downloadRequests).toBe(3);
   });
 
+  it('flushes the last pending batch after the isolate goes idle', async () => {
+    const env = createDownloadEnv({ workerRequestsToday: 4 });
+    const res = await workerEntry.fetch(
+      downloadReq(await ownerUrl(), '203.0.113.33', { method: 'HEAD' }),
+      env
+    );
+    expect(res.status).toBe(206);
+    expect(env.quotaState.workerRequests).toBe(4);
+    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    expect(env.quotaState.workerRequests).toBe(5);
+    expect(env.quotaState.downloadRequests).toBe(1);
+  });
+
   it('fails closed for share downloads when the quota flush write fails', async () => {
     const env = createDownloadEnv();
     const url = await shareUrl();
@@ -439,5 +452,9 @@ describe('Owner vs share download limits', () => {
     expect(res.status).toBe(503);
     const body = (await res.json()) as { error?: { code?: string } };
     expect(body.error?.code).toBe('QUOTA_WRITE_FAILED');
+
+    const owner = await workerEntry.fetch(downloadReq(await ownerUrl(), '203.0.113.34'), env);
+    expect(owner.status).toBe(206);
+    await owner.arrayBuffer();
   });
 });

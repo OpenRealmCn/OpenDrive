@@ -31,9 +31,11 @@ import {
   getShareDownloadMaxConcurrent,
   flushDownloadQuota,
   getEffectiveQuotaUsage,
+  hasPendingDownloadQuota,
   isDownloadQuotaWriteFailed,
   noteDownloadQuota,
   recordQuotaDelta,
+  scheduleDownloadQuotaFlush,
 } from '../utils/quota';
 import {
   evaluateDownloadQuotaBreaker,
@@ -224,16 +226,20 @@ async function noteAndFlushDownload(
 ): Promise<boolean> {
   noteDownloadQuota(delta);
   await flushDownloadQuota(c.env.DB);
+  if (hasPendingDownloadQuota()) {
+    try {
+      scheduleDownloadQuotaFlush(c.env.DB, (promise) => c.executionCtx.waitUntil(promise));
+    } catch {
+      scheduleDownloadQuotaFlush(c.env.DB);
+    }
+  }
   return !isDownloadQuotaWriteFailed();
 }
 
 downloadRoutes.on(['GET', 'HEAD'], '/chunk/:ticket/:index', async (c) => {
   const reqOrigin = c.req.header('Origin');
-  const counted = await noteAndFlushDownload(c, { workerRequests: 1, downloadRequests: 1 });
+  await noteAndFlushDownload(c, { workerRequests: 1, downloadRequests: 1 });
   const ticketRaw = c.req.param('ticket');
-  if (!counted) {
-    return chunkJsonError(c.env, reqOrigin, 'QUOTA_WRITE_FAILED', '今日请求计数写入失败，下载已临时熔断', 503);
-  }
   const idx = Number(c.req.param('index'));
   if (!Number.isInteger(idx) || idx < 0) {
     return chunkJsonError(c.env, reqOrigin, 'INVALID_CHUNK_INDEX', '无效的分片索引', 400);
@@ -567,11 +573,8 @@ downloadRoutes.on(['GET', 'HEAD'], '/chunk/:ticket/:index', async (c) => {
 });
 
 downloadRoutes.on(['GET', 'HEAD'], '/:fileId', async (c) => {
-  const counted = await noteAndFlushDownload(c, { workerRequests: 1, downloadRequests: 1 });
+  await noteAndFlushDownload(c, { workerRequests: 1, downloadRequests: 1 });
   const fileId = c.req.param('fileId');
-  if (!counted) {
-    return jsonError(c, 'QUOTA_WRITE_FAILED', '今日请求计数写入失败，下载已临时熔断', 503);
-  }
   const expStr = c.req.query('exp') || '';
   const dispRaw = c.req.query('disp') || 'attach';
   const shareToken = c.req.query('share') || undefined;
@@ -696,7 +699,12 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', async (c) => {
 
     // SPEC §5.3: When R2 Class B monthly hits hard limit (8,000,000), pause public share downloads
     if (file.driver === 'r2') {
-      const monthly = await getMonthlyQuota(c.env.DB);
+      const monthly = await getMonthlyQuota(c.env.DB).catch(() => ({
+        r2ClassA: 0,
+        r2ClassB: 0,
+        tgUploads: 0,
+        cdnEgressBytes: 0,
+      }));
       const classBLimit = parseIntEnv(c.env.R2_CLASS_B_LIMIT, 8_000_000);
       if (monthly.r2ClassB >= classBLimit) {
         return jsonError(
@@ -839,7 +847,7 @@ downloadRoutes.on(['GET', 'HEAD'], '/:fileId', async (c) => {
     }
 
     // Track CDN egress via signed ep param (immune to origin Host rewrite), with host fallback
-    const endpoints = await getConfiguredEndpoints(c.env);
+    const endpoints = await getConfiguredEndpoints(c.env).catch(() => []);
     const isCdnHost = isCdnEndpointRequest(endpoints, epParam, c.req.url);
 
     scheduleQuota(c, {

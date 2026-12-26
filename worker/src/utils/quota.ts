@@ -445,9 +445,11 @@ export async function getTodayQuotaUsage(db: D1Database, now = new Date()): Prom
 }
 
 /** Flush download counters after this many noted requests in one isolate. */
-export const DOWNLOAD_QUOTA_FLUSH_EVERY_N = 25;
-/** Or flush at least this often while traffic is sparse. */
-export const DOWNLOAD_QUOTA_FLUSH_EVERY_MS = 3_000;
+export const DOWNLOAD_QUOTA_FLUSH_EVERY_N = 10;
+/** Delayed end-of-batch flush after the last request in an isolate. */
+export const DOWNLOAD_QUOTA_FLUSH_DELAY_MS = 2_500;
+/** Short backoff before retrying a failed counter flush. */
+export const DOWNLOAD_QUOTA_RETRY_BACKOFF_MS = 1_000;
 
 interface PendingDownloadQuota {
   dateUtc: string;
@@ -471,10 +473,20 @@ function emptyPending(now = Date.now()): PendingDownloadQuota {
 
 let pendingDownloadQuota = emptyPending();
 let downloadQuotaWriteFailed = false;
+let lastFailedFlushMs = 0;
+let delayedFlush: Promise<void> | null = null;
+let flushGeneration = 0;
 
 export function resetDownloadQuotaBatchForTests(): void {
   pendingDownloadQuota = emptyPending();
   downloadQuotaWriteFailed = false;
+  lastFailedFlushMs = 0;
+  delayedFlush = null;
+  flushGeneration += 1;
+}
+
+export function hasPendingDownloadQuota(): boolean {
+  return pendingDownloadQuota.noted > 0;
 }
 
 export function isDownloadQuotaWriteFailed(): boolean {
@@ -502,10 +514,13 @@ export async function flushDownloadQuota(
   nowMs = Date.now()
 ): Promise<boolean> {
   if (pendingDownloadQuota.noted === 0) return !downloadQuotaWriteFailed;
-  const due =
-    force ||
-    pendingDownloadQuota.noted >= DOWNLOAD_QUOTA_FLUSH_EVERY_N ||
-    nowMs - pendingDownloadQuota.lastFlushMs >= DOWNLOAD_QUOTA_FLUSH_EVERY_MS;
+  if (
+    downloadQuotaWriteFailed &&
+    nowMs - lastFailedFlushMs < DOWNLOAD_QUOTA_RETRY_BACKOFF_MS
+  ) {
+    return false;
+  }
+  const due = force || pendingDownloadQuota.noted >= DOWNLOAD_QUOTA_FLUSH_EVERY_N;
   if (!due) return !downloadQuotaWriteFailed;
 
   const snap = { ...pendingDownloadQuota };
@@ -517,6 +532,7 @@ export async function flushDownloadQuota(
       shareDownloadRequests: snap.shareDownloadRequests,
     });
     downloadQuotaWriteFailed = false;
+    lastFailedFlushMs = 0;
     return true;
   } catch (err) {
     pendingDownloadQuota.workerRequests += snap.workerRequests;
@@ -524,9 +540,30 @@ export async function flushDownloadQuota(
     pendingDownloadQuota.shareDownloadRequests += snap.shareDownloadRequests;
     pendingDownloadQuota.noted += snap.noted;
     downloadQuotaWriteFailed = true;
+    lastFailedFlushMs = nowMs;
     console.error('Download quota flush failed:', err);
     return false;
   }
+}
+
+export function scheduleDownloadQuotaFlush(
+  db: D1Database,
+  waitUntil?: (promise: Promise<unknown>) => void
+): void {
+  if (pendingDownloadQuota.noted === 0 || delayedFlush) return;
+  const generation = flushGeneration;
+  const task = (async () => {
+    await new Promise((resolve) => setTimeout(resolve, DOWNLOAD_QUOTA_FLUSH_DELAY_MS));
+    if (generation !== flushGeneration) return;
+    delayedFlush = null;
+    await flushDownloadQuota(db, true);
+    if (pendingDownloadQuota.noted > 0) {
+      scheduleDownloadQuotaFlush(db, waitUntil);
+    }
+  })();
+  delayedFlush = task;
+  if (waitUntil) waitUntil(task);
+  else void task;
 }
 
 export async function getEffectiveQuotaUsage(db: D1Database): Promise<TodayQuotaUsage> {
